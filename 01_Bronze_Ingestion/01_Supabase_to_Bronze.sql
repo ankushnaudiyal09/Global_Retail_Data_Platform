@@ -1,0 +1,229 @@
+-- Databricks notebook source
+-- MAGIC %py
+-- MAGIC %pip install pg8000
+
+-- COMMAND ----------
+
+-- MAGIC %python
+-- MAGIC import uuid
+-- MAGIC import json
+-- MAGIC import pg8000
+-- MAGIC from datetime import datetime, timezone, timedelta
+-- MAGIC from pyspark.sql import functions as F
+-- MAGIC from pyspark.sql import types as T
+-- MAGIC
+-- MAGIC # 1. Parent-Child Widget Support (accepts batch_id from Parent Orchestrator, or generates one if run standalone)
+-- MAGIC dbutils.widgets.text("batch_id", "")
+-- MAGIC passed_batch_id = dbutils.widgets.get("batch_id").strip()
+-- MAGIC batch_id = passed_batch_id if passed_batch_id else f"BATCH_PG_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+-- MAGIC batch_upper_bound = datetime.now(timezone.utc)
+-- MAGIC print(f"Starting Supabase -> Bronze Ingestion | Batch ID: {batch_id}")
+-- MAGIC
+-- MAGIC # 2. Supabase Connection Helper (Secret Scope)
+-- MAGIC def get_pg_connection():
+-- MAGIC     return pg8000.connect(
+-- MAGIC         host="<YOUR_READONLY_DB_USER>",
+-- MAGIC         port=5432,
+-- MAGIC         database="postgres",
+-- MAGIC         user="retail_databricks_reader.phpxkfombbslclhqayiy",
+-- MAGIC         password=dbutils.secrets.get(scope="retail-project-scope", key="supabase-db-password"),
+-- MAGIC         ssl_context=True,
+-- MAGIC         timeout=30
+-- MAGIC     )
+-- MAGIC
+-- MAGIC # 3. Read Active Table & Watermark Metadata
+-- MAGIC tables_df = spark.sql("""
+-- MAGIC     SELECT 
+-- MAGIC         t.table_config_id,
+-- MAGIC         t.pipeline_id,
+-- MAGIC         t.source_schema,
+-- MAGIC         t.source_table,
+-- MAGIC         t.bronze_schema,
+-- MAGIC         t.bronze_table,
+-- MAGIC         t.load_type,
+-- MAGIC         t.primary_key_columns,
+-- MAGIC         t.watermark_column,
+-- MAGIC         COALESCE(t.overlap_minutes, 15) AS overlap_minutes,
+-- MAGIC         w.last_success_timestamp,
+-- MAGIC         w.last_success_key
+-- MAGIC     FROM retail_catalog.retail_control.meta_table_config t
+-- MAGIC     LEFT JOIN retail_catalog.retail_control.meta_watermark w
+-- MAGIC         ON t.table_config_id = w.table_config_id
+-- MAGIC     WHERE t.source_id = 'SRC_SUPABASE'
+-- MAGIC       AND t.is_active = TRUE
+-- MAGIC     ORDER BY t.source_table
+-- MAGIC """)
+-- MAGIC
+-- MAGIC table_configs = tables_df.collect()
+-- MAGIC print(f"Loaded {len(table_configs)} active table configurations.")
+-- MAGIC
+-- MAGIC conn = get_pg_connection()
+-- MAGIC cursor = conn.cursor()
+-- MAGIC summary = []
+-- MAGIC failed_tables = []
+-- MAGIC
+-- MAGIC try:
+-- MAGIC     for cfg in table_configs:
+-- MAGIC         run_id = f"RUN_{uuid.uuid4().hex[:12]}"
+-- MAGIC         start_ts = datetime.now(timezone.utc)
+-- MAGIC         tbl_id = cfg["table_config_id"]
+-- MAGIC         src_schema = cfg["source_schema"]
+-- MAGIC         src_table = cfg["source_table"]
+-- MAGIC         bronze_target = f"retail_catalog.{cfg['bronze_schema']}.{cfg['bronze_table']}"
+-- MAGIC         pk_col = cfg["primary_key_columns"][0]
+-- MAGIC         wm_col = cfg["watermark_column"]
+-- MAGIC         overlap_min = cfg["overlap_minutes"]
+-- MAGIC         last_ts = cfg["last_success_timestamp"]
+-- MAGIC         last_key = cfg["last_success_key"]
+-- MAGIC
+-- MAGIC         try:
+-- MAGIC             if last_ts is None:
+-- MAGIC                 query = f"""
+-- MAGIC                     SELECT * FROM {src_schema}.{src_table}
+-- MAGIC                     WHERE {wm_col} <= %s
+-- MAGIC                     ORDER BY {wm_col} ASC, {pk_col} ASC
+-- MAGIC                 """
+-- MAGIC                 params = (batch_upper_bound,)
+-- MAGIC             else:
+-- MAGIC                 if last_ts.tzinfo is None:
+-- MAGIC                     last_ts = last_ts.replace(tzinfo=timezone.utc)
+-- MAGIC                 effective_ts = last_ts - timedelta(minutes=overlap_min)
+-- MAGIC                 safe_key = last_key if last_key else "00000000-0000-0000-0000-000000000000"
+-- MAGIC                 query = f"""
+-- MAGIC                     SELECT * FROM {src_schema}.{src_table}
+-- MAGIC                     WHERE {wm_col} <= %s
+-- MAGIC                       AND (
+-- MAGIC                           {wm_col} > %s
+-- MAGIC                           OR ({wm_col} = %s AND {pk_col}::text > %s)
+-- MAGIC                       )
+-- MAGIC                     ORDER BY {wm_col} ASC, {pk_col} ASC
+-- MAGIC                 """
+-- MAGIC                 params = (batch_upper_bound, effective_ts, effective_ts, safe_key)
+-- MAGIC
+-- MAGIC             cursor.execute(query, params)
+-- MAGIC             rows = cursor.fetchall()
+-- MAGIC             col_names = [desc[0] for desc in cursor.description]
+-- MAGIC             records_read = len(rows)
+-- MAGIC
+-- MAGIC             if records_read > 0:
+-- MAGIC                 cleaned_rows = []
+-- MAGIC                 max_wm_ts = None
+-- MAGIC                 max_wm_key = None
+-- MAGIC
+-- MAGIC                 wm_idx = col_names.index(wm_col)
+-- MAGIC                 pk_idx = col_names.index(pk_col)
+-- MAGIC
+-- MAGIC                 for r in rows:
+-- MAGIC                     row_dict = {}
+-- MAGIC                     for i, c_name in enumerate(col_names):
+-- MAGIC                         val = r[i]
+-- MAGIC                         if val is None:
+-- MAGIC                             row_dict[c_name] = None
+-- MAGIC                         elif isinstance(val, (dict, list)):
+-- MAGIC                             row_dict[c_name] = json.dumps(val, sort_keys=True)
+-- MAGIC                         elif isinstance(val, datetime):
+-- MAGIC                             row_dict[c_name] = val.astimezone(timezone.utc) if val.tzinfo else val.replace(tzinfo=timezone.utc)
+-- MAGIC                         else:
+-- MAGIC                             row_dict[c_name] = str(val)
+-- MAGIC
+-- MAGIC                     curr_ts = r[wm_idx]
+-- MAGIC                     if curr_ts.tzinfo is None:
+-- MAGIC                         curr_ts = curr_ts.replace(tzinfo=timezone.utc)
+-- MAGIC                     curr_key = str(r[pk_idx])
+-- MAGIC
+-- MAGIC                     if (max_wm_ts is None) or (curr_ts > max_wm_ts) or (curr_ts == max_wm_ts and curr_key > max_wm_key):
+-- MAGIC                         max_wm_ts = curr_ts
+-- MAGIC                         max_wm_key = curr_key
+-- MAGIC
+-- MAGIC                     cleaned_rows.append(row_dict)
+-- MAGIC
+-- MAGIC                 schema_fields = []
+-- MAGIC                 for i, c_name in enumerate(col_names):
+-- MAGIC                     sample_val = next((r[i] for r in rows if r[i] is not None), None)
+-- MAGIC                     if isinstance(sample_val, datetime):
+-- MAGIC                         schema_fields.append(T.StructField(c_name, T.TimestampType(), True))
+-- MAGIC                     else:
+-- MAGIC                         schema_fields.append(T.StructField(c_name, T.StringType(), True))
+-- MAGIC
+-- MAGIC                 df_raw = spark.createDataFrame(cleaned_rows, schema=T.StructType(schema_fields))
+-- MAGIC
+-- MAGIC                 business_cols = [F.coalesce(F.col(c).cast("string"), F.lit("")) for c in col_names]
+-- MAGIC                 df_bronze = (
+-- MAGIC                     df_raw
+-- MAGIC                     .withColumn("_source_system", F.lit("SRC_SUPABASE"))
+-- MAGIC                     .withColumn("_source_table", F.lit(src_table))
+-- MAGIC                     .withColumn("_source_file_name", F.lit(None).cast("string"))
+-- MAGIC                     .withColumn("_source_file_path", F.lit(None).cast("string"))
+-- MAGIC                     .withColumn("_ingested_at", F.current_timestamp())
+-- MAGIC                     .withColumn("_batch_id", F.lit(batch_id))
+-- MAGIC                     .withColumn("_record_hash", F.sha2(F.concat_ws("||", *business_cols), 256))
+-- MAGIC                 )
+-- MAGIC
+-- MAGIC                 df_bronze.write.format("delta").mode("append").option("mergeSchema", "true").saveAsTable(bronze_target)
+-- MAGIC
+-- MAGIC                 spark.sql(f"""
+-- MAGIC                     UPDATE retail_catalog.retail_control.meta_watermark
+-- MAGIC                     SET last_success_timestamp = TIMESTAMP '{max_wm_ts.strftime('%Y-%m-%d %H:%M:%S.%f')}',
+-- MAGIC                         last_success_key = '{max_wm_key}',
+-- MAGIC                         last_batch_id = '{batch_id}',
+-- MAGIC                         updated_at = CURRENT_TIMESTAMP()
+-- MAGIC                     WHERE table_config_id = '{tbl_id}'
+-- MAGIC                 """)
+-- MAGIC
+-- MAGIC             end_ts = datetime.now(timezone.utc)
+-- MAGIC
+-- MAGIC             spark.sql(f"""
+-- MAGIC                 INSERT INTO retail_catalog.retail_control.meta_pipeline_run_log
+-- MAGIC                 VALUES (
+-- MAGIC                     '{run_id}', '{cfg["pipeline_id"]}', '{tbl_id}', '{batch_id}',
+-- MAGIC                     TIMESTAMP '{start_ts.strftime('%Y-%m-%d %H:%M:%S.%f')}',
+-- MAGIC                     TIMESTAMP '{end_ts.strftime('%Y-%m-%d %H:%M:%S.%f')}',
+-- MAGIC                     'SUCCESS', {records_read}, {records_read}, 0, NULL, 0, CURRENT_TIMESTAMP()
+-- MAGIC                 )
+-- MAGIC             """)
+-- MAGIC             summary.append((src_table, bronze_target, records_read, "SUCCESS"))
+-- MAGIC             print(f"[SUCCESS] {src_table:<28} -> {records_read} rows written")
+-- MAGIC
+-- MAGIC         except Exception as table_err:
+-- MAGIC             end_ts = datetime.now(timezone.utc)
+-- MAGIC             err_msg = str(table_err).replace("'", "''")[:500]
+-- MAGIC             failed_tables.append(src_table)
+-- MAGIC             spark.sql(f"""
+-- MAGIC                 INSERT INTO retail_catalog.retail_control.meta_pipeline_run_log
+-- MAGIC                 VALUES (
+-- MAGIC                     '{run_id}', '{cfg["pipeline_id"]}', '{tbl_id}', '{batch_id}',
+-- MAGIC                     TIMESTAMP '{start_ts.strftime('%Y-%m-%d %H:%M:%S.%f')}',
+-- MAGIC                     TIMESTAMP '{end_ts.strftime('%Y-%m-%d %H:%M:%S.%f')}',
+-- MAGIC                     'FAILED', 0, 0, 0, '{err_msg}', 0, CURRENT_TIMESTAMP()
+-- MAGIC                 )
+-- MAGIC             """)
+-- MAGIC             summary.append((src_table, bronze_target, 0, f"FAILED: {err_msg[:80]}"))
+-- MAGIC             print(f"[FAILED]  {src_table:<28} -> {err_msg[:120]}")
+-- MAGIC
+-- MAGIC finally:
+-- MAGIC     cursor.close()
+-- MAGIC     conn.close()
+-- MAGIC
+-- MAGIC display(spark.createDataFrame(summary, ["source_table", "bronze_table", "rows_ingested", "status"]))
+-- MAGIC
+-- MAGIC if failed_tables:
+-- MAGIC     raise RuntimeError(f"Supabase Bronze Ingestion failed for tables: {failed_tables}")
+-- MAGIC
+-- MAGIC dbutils.notebook.exit(json.dumps({"step": "01_Supabase_to_Bronze", "batch_id": batch_id, "tables_processed": len(summary), "status": "SUCCESS"}))
+
+-- COMMAND ----------
+
+SELECT 
+    t.source_table,
+    t.bronze_table,
+    w.last_success_timestamp,
+    w.last_success_key,
+    r.records_written,
+    r.run_status
+FROM retail_catalog.retail_control.meta_table_config t
+JOIN retail_catalog.retail_control.meta_watermark w
+    ON t.table_config_id = w.table_config_id
+JOIN retail_catalog.retail_control.meta_pipeline_run_log r
+    ON t.table_config_id = r.table_config_id
+WHERE r.batch_id = 'BATCH_PG_20261127_171800_5da7e0'
+ORDER BY t.source_table;

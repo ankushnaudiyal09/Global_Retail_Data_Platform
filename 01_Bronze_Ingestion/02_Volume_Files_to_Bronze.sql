@@ -1,0 +1,237 @@
+-- Databricks notebook source
+-- MAGIC %python
+-- MAGIC import os
+-- MAGIC import uuid
+-- MAGIC import json
+-- MAGIC import hashlib
+-- MAGIC import shutil
+-- MAGIC from datetime import datetime, timezone, timedelta
+-- MAGIC from pyspark.sql import functions as F
+-- MAGIC
+-- MAGIC # 1. Parent-Child Widget Support
+-- MAGIC dbutils.widgets.text("batch_id", "")
+-- MAGIC passed_batch_id = dbutils.widgets.get("batch_id").strip()
+-- MAGIC batch_id = passed_batch_id if passed_batch_id else f"BATCH_FILE_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+-- MAGIC print(f"Starting Volume Files -> Bronze Auto Loader Ingestion | Batch ID: {batch_id}")
+-- MAGIC
+-- MAGIC # 2. Ensure processed_file_ledger has v1.2 claim/lease/retry columns
+-- MAGIC existing_cols = {c.lower() for c in spark.table("retail_catalog.retail_control.processed_file_ledger").columns}
+-- MAGIC alter_statements = []
+-- MAGIC if "claim_token" not in existing_cols:
+-- MAGIC     alter_statements.append("ALTER TABLE retail_catalog.retail_control.processed_file_ledger ADD COLUMNS (claim_token STRING)")
+-- MAGIC if "lease_until" not in existing_cols:
+-- MAGIC     alter_statements.append("ALTER TABLE retail_catalog.retail_control.processed_file_ledger ADD COLUMNS (lease_until TIMESTAMP)")
+-- MAGIC if "attempt_count" not in existing_cols:
+-- MAGIC     alter_statements.append("ALTER TABLE retail_catalog.retail_control.processed_file_ledger ADD COLUMNS (attempt_count INT)")
+-- MAGIC if "row_count" not in existing_cols:
+-- MAGIC     alter_statements.append("ALTER TABLE retail_catalog.retail_control.processed_file_ledger ADD COLUMNS (row_count BIGINT)")
+-- MAGIC if "updated_at" not in existing_cols:
+-- MAGIC     alter_statements.append("ALTER TABLE retail_catalog.retail_control.processed_file_ledger ADD COLUMNS (updated_at TIMESTAMP)")
+-- MAGIC
+-- MAGIC for stmt in alter_statements:
+-- MAGIC     spark.sql(stmt)
+-- MAGIC
+-- MAGIC # 3. Read Active File Feed Metadata
+-- MAGIC file_configs = spark.sql("""
+-- MAGIC     SELECT 
+-- MAGIC         file_config_id,
+-- MAGIC         source_id,
+-- MAGIC         file_dataset_name,
+-- MAGIC         volume_path,
+-- MAGIC         file_format,
+-- MAGIC         file_pattern,
+-- MAGIC         delimiter,
+-- MAGIC         header_present,
+-- MAGIC         schema_location,
+-- MAGIC         bronze_table
+-- MAGIC     FROM retail_catalog.retail_control.meta_file_config
+-- MAGIC     WHERE source_id = 'SRC_VOLUME'
+-- MAGIC       AND is_active = TRUE
+-- MAGIC     ORDER BY file_config_id
+-- MAGIC """).collect()
+-- MAGIC
+-- MAGIC def compute_sha256(local_path):
+-- MAGIC     h = hashlib.sha256()
+-- MAGIC     with open(local_path, "rb") as f:
+-- MAGIC         for chunk in iter(lambda: f.read(8192), b""):
+-- MAGIC             h.update(chunk)
+-- MAGIC     return h.hexdigest()
+-- MAGIC
+-- MAGIC summary = []
+-- MAGIC failed_feeds = []
+-- MAGIC
+-- MAGIC for cfg in file_configs:
+-- MAGIC     cfg_id         = cfg["file_config_id"]
+-- MAGIC     landing_dir    = cfg["volume_path"].rstrip("/")
+-- MAGIC     checkpoint_dir = cfg["schema_location"].rstrip("/")
+-- MAGIC     bronze_target  = f"retail_catalog.retail_bronze.{cfg['bronze_table']}"
+-- MAGIC     archive_dir    = landing_dir.replace("/landing/", "/archive/")
+-- MAGIC     quarantine_dir = landing_dir.replace("/landing/", "/quarantine/")
+-- MAGIC
+-- MAGIC     os.makedirs(archive_dir, exist_ok=True)
+-- MAGIC     os.makedirs(quarantine_dir, exist_ok=True)
+-- MAGIC     os.makedirs(checkpoint_dir, exist_ok=True)
+-- MAGIC
+-- MAGIC     discovered_files = [
+-- MAGIC         f for f in os.listdir(landing_dir)
+-- MAGIC         if f.endswith(".csv") and os.path.isfile(os.path.join(landing_dir, f))
+-- MAGIC     ]
+-- MAGIC
+-- MAGIC     if not discovered_files:
+-- MAGIC         print(f"[SKIP]    {cfg_id:<26} -> No new CSV files in landing/")
+-- MAGIC         summary.append((cfg_id, bronze_target, 0, 0, "NO_NEW_FILES"))
+-- MAGIC         continue
+-- MAGIC
+-- MAGIC     files_processed = 0
+-- MAGIC     total_rows_written = 0
+-- MAGIC
+-- MAGIC     for fname in discovered_files:
+-- MAGIC         run_id = f"RUN_{uuid.uuid4().hex[:12]}"
+-- MAGIC         start_ts = datetime.now(timezone.utc)
+-- MAGIC         src_path = os.path.join(landing_dir, fname)
+-- MAGIC         f_stat = os.stat(src_path)
+-- MAGIC         f_size = f_stat.st_size
+-- MAGIC         f_mod  = datetime.fromtimestamp(f_stat.st_mtime, tz=timezone.utc)
+-- MAGIC         f_hash = compute_sha256(src_path)
+-- MAGIC
+-- MAGIC         # Idempotency Check: (file_config_id, file_hash)
+-- MAGIC         existing = spark.sql(f"""
+-- MAGIC             SELECT file_record_id, processing_status
+-- MAGIC             FROM retail_catalog.retail_control.processed_file_ledger
+-- MAGIC             WHERE file_config_id = '{cfg_id}'
+-- MAGIC               AND file_hash = '{f_hash}'
+-- MAGIC               AND processing_status IN ('SUCCESS', 'ARCHIVED')
+-- MAGIC             LIMIT 1
+-- MAGIC         """).collect()
+-- MAGIC
+-- MAGIC         if existing:
+-- MAGIC             print(f"[DUP]     {fname} already processed (hash match). Moving duplicate to quarantine.")
+-- MAGIC             shutil.move(src_path, os.path.join(quarantine_dir, f"DUP_{fname}"))
+-- MAGIC             continue
+-- MAGIC
+-- MAGIC         file_rec_id = f"FREC_{uuid.uuid4().hex[:12]}"
+-- MAGIC         claim_token = f"CLM_{uuid.uuid4().hex[:10]}"
+-- MAGIC         lease_until = start_ts + timedelta(minutes=30)
+-- MAGIC
+-- MAGIC         spark.sql(f"""
+-- MAGIC             INSERT INTO retail_catalog.retail_control.processed_file_ledger
+-- MAGIC             (file_record_id, file_config_id, file_name, file_path, file_size, file_modified_at,
+-- MAGIC              file_hash, batch_id, processing_status, processed_at, error_message,
+-- MAGIC              claim_token, lease_until, attempt_count, row_count, updated_at)
+-- MAGIC             VALUES (
+-- MAGIC                 '{file_rec_id}', '{cfg_id}', '{fname}', '{src_path}', {f_size},
+-- MAGIC                 TIMESTAMP '{f_mod.strftime('%Y-%m-%d %H:%M:%S.%f')}',
+-- MAGIC                 '{f_hash}', '{batch_id}', 'CLAIMED', NULL, NULL,
+-- MAGIC                 '{claim_token}', TIMESTAMP '{lease_until.strftime('%Y-%m-%d %H:%M:%S.%f')}',
+-- MAGIC                 1, 0, CURRENT_TIMESTAMP()
+-- MAGIC             )
+-- MAGIC         """)
+-- MAGIC
+-- MAGIC         try:
+-- MAGIC             spark.sql(f"""
+-- MAGIC                 UPDATE retail_catalog.retail_control.processed_file_ledger
+-- MAGIC                 SET processing_status = 'PROCESSING', updated_at = CURRENT_TIMESTAMP()
+-- MAGIC                 WHERE file_record_id = '{file_rec_id}' AND claim_token = '{claim_token}'
+-- MAGIC             """)
+-- MAGIC
+-- MAGIC             df_stream = (
+-- MAGIC                 spark.readStream
+-- MAGIC                 .format("cloudFiles")
+-- MAGIC                 .option("cloudFiles.format", "csv")
+-- MAGIC                 .option("cloudFiles.schemaLocation", checkpoint_dir)
+-- MAGIC                 .option("cloudFiles.inferColumnTypes", "false")
+-- MAGIC                 .option("header", str(cfg["header_present"]).lower())
+-- MAGIC                 .option("delimiter", cfg["delimiter"])
+-- MAGIC                 .option("pathGlobFilter", cfg["file_pattern"])
+-- MAGIC                 .load(landing_dir)
+-- MAGIC             )
+-- MAGIC
+-- MAGIC             business_cols = [F.coalesce(F.col(c).cast("string"), F.lit("")) for c in df_stream.columns if not c.startswith("_")]
+-- MAGIC
+-- MAGIC             df_bronze = (
+-- MAGIC                 df_stream
+-- MAGIC                 .withColumn("_source_system", F.lit("SRC_VOLUME"))
+-- MAGIC                 .withColumn("_source_table", F.lit(cfg["bronze_table"]))
+-- MAGIC                 .withColumn("_source_file_name", F.lit(fname))
+-- MAGIC                 .withColumn("_source_file_path", F.lit(src_path))
+-- MAGIC                 .withColumn("_ingested_at", F.current_timestamp())
+-- MAGIC                 .withColumn("_batch_id", F.lit(batch_id))
+-- MAGIC                 .withColumn("_record_hash", F.sha2(F.concat_ws("||", *business_cols), 256))
+-- MAGIC             )
+-- MAGIC
+-- MAGIC             query = (
+-- MAGIC                 df_bronze.writeStream
+-- MAGIC                 .format("delta")
+-- MAGIC                 .outputMode("append")
+-- MAGIC                 .option("checkpointLocation", f"{checkpoint_dir}/_delta_ckpt")
+-- MAGIC                 .option("mergeSchema", "true")
+-- MAGIC                 .trigger(availableNow=True)
+-- MAGIC                 .toTable(bronze_target)
+-- MAGIC             )
+-- MAGIC             query.awaitTermination()
+-- MAGIC
+-- MAGIC             rows_written = spark.sql(f"""
+-- MAGIC                 SELECT COUNT(*) AS cnt FROM {bronze_target} WHERE _batch_id = '{batch_id}'
+-- MAGIC             """).collect()[0]["cnt"]
+-- MAGIC
+-- MAGIC             archived_path = os.path.join(archive_dir, fname)
+-- MAGIC             shutil.move(src_path, archived_path)
+-- MAGIC
+-- MAGIC             end_ts = datetime.now(timezone.utc)
+-- MAGIC
+-- MAGIC             spark.sql(f"""
+-- MAGIC                 UPDATE retail_catalog.retail_control.processed_file_ledger
+-- MAGIC                 SET processing_status = 'ARCHIVED',
+-- MAGIC                     file_path = '{archived_path}',
+-- MAGIC                     row_count = {rows_written},
+-- MAGIC                     processed_at = TIMESTAMP '{end_ts.strftime('%Y-%m-%d %H:%M:%S.%f')}',
+-- MAGIC                     claim_token = NULL,
+-- MAGIC                     lease_until = NULL,
+-- MAGIC                     updated_at = CURRENT_TIMESTAMP()
+-- MAGIC                 WHERE file_record_id = '{file_rec_id}'
+-- MAGIC             """)
+-- MAGIC
+-- MAGIC             spark.sql(f"""
+-- MAGIC                 INSERT INTO retail_catalog.retail_control.meta_pipeline_run_log
+-- MAGIC                 VALUES (
+-- MAGIC                     '{run_id}', 'PIPE_VOLUME_FILES', '{cfg_id}', '{batch_id}',
+-- MAGIC                     TIMESTAMP '{start_ts.strftime('%Y-%m-%d %H:%M:%S.%f')}',
+-- MAGIC                     TIMESTAMP '{end_ts.strftime('%Y-%m-%d %H:%M:%S.%f')}',
+-- MAGIC                     'SUCCESS', {rows_written}, {rows_written}, 0, NULL, 0, CURRENT_TIMESTAMP()
+-- MAGIC                 )
+-- MAGIC             """)
+-- MAGIC
+-- MAGIC             files_processed += 1
+-- MAGIC             total_rows_written += rows_written
+-- MAGIC             print(f"[SUCCESS] {cfg_id:<26} | {fname} -> {rows_written} rows -> Archived")
+-- MAGIC
+-- MAGIC         except Exception as file_err:
+-- MAGIC             end_ts = datetime.now(timezone.utc)
+-- MAGIC             err_msg = str(file_err).replace("'", "''")[:500]
+-- MAGIC             failed_feeds.append(cfg_id)
+-- MAGIC             quarantined_path = os.path.join(quarantine_dir, fname)
+-- MAGIC             if os.path.exists(src_path):
+-- MAGIC                 shutil.move(src_path, quarantined_path)
+-- MAGIC
+-- MAGIC             spark.sql(f"""
+-- MAGIC                 UPDATE retail_catalog.retail_control.processed_file_ledger
+-- MAGIC                 SET processing_status = 'QUARANTINED',
+-- MAGIC                     file_path = '{quarantined_path}',
+-- MAGIC                     error_message = '{err_msg}',
+-- MAGIC                     claim_token = NULL,
+-- MAGIC                     lease_until = NULL,
+-- MAGIC                     updated_at = CURRENT_TIMESTAMP()
+-- MAGIC                 WHERE file_record_id = '{file_rec_id}'
+-- MAGIC             """)
+-- MAGIC             summary.append((cfg_id, bronze_target, 0, 0, f"FAILED: {err_msg[:80]}"))
+-- MAGIC             print(f"[FAILED]  {cfg_id:<26} | {fname} -> {err_msg[:120]}")
+-- MAGIC
+-- MAGIC     if files_processed > 0:
+-- MAGIC         summary.append((cfg_id, bronze_target, files_processed, total_rows_written, "SUCCESS"))
+-- MAGIC
+-- MAGIC display(spark.createDataFrame(summary, ["file_config_id", "bronze_table", "files_processed", "rows_ingested", "status"]))
+-- MAGIC
+-- MAGIC if failed_feeds:
+-- MAGIC     raise RuntimeError(f"Volume File Bronze Ingestion failed for feeds: {failed_feeds}")
+-- MAGIC
+-- MAGIC dbutils.notebook.exit(json.dumps({"step": "02_Volume_Files_to_Bronze", "batch_id": batch_id, "feeds_processed": len(summary), "status": "SUCCESS"}))

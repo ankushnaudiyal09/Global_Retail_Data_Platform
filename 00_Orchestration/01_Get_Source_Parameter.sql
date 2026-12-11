@@ -1,0 +1,104 @@
+-- Databricks notebook source
+-- MAGIC %python
+-- MAGIC import json
+-- MAGIC from datetime import datetime, timezone
+-- MAGIC
+-- MAGIC # 1. Job Parameters (Passed from Master Job / Jobs UI)
+-- MAGIC dbutils.widgets.text("source_system", "SRC_SUPABASE")
+-- MAGIC dbutils.widgets.text("run_id", "")
+-- MAGIC
+-- MAGIC source_system = dbutils.widgets.get("source_system").strip().upper()
+-- MAGIC run_id = dbutils.widgets.get("run_id").strip() or f"MANUAL_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
+-- MAGIC
+-- MAGIC if source_system == "SRC_SUPABASE":
+-- MAGIC     rows = spark.sql("""
+-- MAGIC         SELECT
+-- MAGIC             t.table_config_id,
+-- MAGIC             t.pipeline_id,
+-- MAGIC             t.source_schema,
+-- MAGIC             t.source_table,
+-- MAGIC             t.bronze_schema,
+-- MAGIC             t.bronze_table,
+-- MAGIC             CONCAT('silver_', t.source_table) AS silver_table,
+-- MAGIC             t.load_type,
+-- MAGIC             t.primary_key_columns,
+-- MAGIC             t.watermark_column,
+-- MAGIC             COALESCE(t.overlap_minutes, 15) AS overlap_minutes,
+-- MAGIC             w.last_success_timestamp,
+-- MAGIC             w.last_success_key
+-- MAGIC         FROM retail_catalog.retail_control.meta_table_config t
+-- MAGIC         LEFT JOIN retail_catalog.retail_control.meta_watermark w
+-- MAGIC             ON t.table_config_id = w.table_config_id
+-- MAGIC         WHERE t.source_id = 'SRC_SUPABASE'
+-- MAGIC           AND t.is_active = TRUE
+-- MAGIC         ORDER BY t.source_table
+-- MAGIC     """).collect()
+-- MAGIC
+-- MAGIC     param_list = [
+-- MAGIC         {
+-- MAGIC             "table_config_id": r["table_config_id"],
+-- MAGIC             "pipeline_id": r["pipeline_id"],
+-- MAGIC             "source_schema": r["source_schema"],
+-- MAGIC             "source_table": r["source_table"],
+-- MAGIC             "bronze_schema": r["bronze_schema"],
+-- MAGIC             "bronze_table": r["bronze_table"],
+-- MAGIC             "silver_table": r["silver_table"],
+-- MAGIC             "load_type": r["load_type"],
+-- MAGIC             "primary_key_columns": list(r["primary_key_columns"]),
+-- MAGIC             "watermark_column": r["watermark_column"],
+-- MAGIC             "overlap_minutes": int(r["overlap_minutes"]),
+-- MAGIC             "last_success_timestamp": r["last_success_timestamp"].isoformat() if r["last_success_timestamp"] else None,
+-- MAGIC             "last_success_key": r["last_success_key"]
+-- MAGIC         }
+-- MAGIC         for r in rows
+-- MAGIC     ]
+-- MAGIC
+-- MAGIC elif source_system == "SRC_VOLUME":
+-- MAGIC     silver_map = {
+-- MAGIC         "bronze_file_supplier_master": "silver_supplier_master_feed",
+-- MAGIC         "bronze_file_supplier_catalogue": "silver_supplier_catalogue",
+-- MAGIC         "bronze_file_inventory_snapshots": "silver_inventory_snapshots",
+-- MAGIC         "bronze_file_carrier_reports": "silver_carrier_tracking_updates",
+-- MAGIC         "bronze_file_product_cost_updates": "silver_supplier_cost_updates"
+-- MAGIC     }
+-- MAGIC     rows = spark.sql("""
+-- MAGIC         SELECT
+-- MAGIC             file_config_id,
+-- MAGIC             file_dataset_name,
+-- MAGIC             volume_path,
+-- MAGIC             file_pattern,
+-- MAGIC             delimiter,
+-- MAGIC             header_present,
+-- MAGIC             schema_location,
+-- MAGIC             bronze_table
+-- MAGIC         FROM retail_catalog.retail_control.meta_file_config
+-- MAGIC         WHERE source_id = 'SRC_VOLUME'
+-- MAGIC           AND is_active = TRUE
+-- MAGIC         ORDER BY file_config_id
+-- MAGIC     """).collect()
+-- MAGIC
+-- MAGIC     param_list = [
+-- MAGIC         {
+-- MAGIC             "file_config_id": r["file_config_id"],
+-- MAGIC             "file_dataset_name": r["file_dataset_name"],
+-- MAGIC             "volume_path": r["volume_path"],
+-- MAGIC             "file_pattern": r["file_pattern"],
+-- MAGIC             "delimiter": r["delimiter"],
+-- MAGIC             "header_present": bool(r["header_present"]),
+-- MAGIC             "schema_location": r["schema_location"],
+-- MAGIC             "bronze_table": r["bronze_table"],
+-- MAGIC             "silver_table": silver_map.get(r["bronze_table"], r["bronze_table"].replace("bronze_file_", "silver_"))
+-- MAGIC         }
+-- MAGIC         for r in rows
+-- MAGIC     ]
+-- MAGIC else:
+-- MAGIC     raise ValueError(f"Unsupported source_system: {source_system}")
+-- MAGIC
+-- MAGIC # 2. Publish Task Values for Downstream Tasks (Bronze & Silver)
+-- MAGIC dbutils.jobs.taskValues.set(key="table_parameters", value=json.dumps(param_list))
+-- MAGIC
+-- MAGIC print(f"[{source_system}] Published {len(param_list)} configurations for run_id={run_id}")
+-- MAGIC display(spark.createDataFrame(
+-- MAGIC     [(i + 1, item.get("source_table") or item.get("file_config_id"), item["bronze_table"], item["silver_table"]) for i, item in enumerate(param_list)],
+-- MAGIC     ["seq", "source_entity", "bronze_table", "silver_table"]
+-- MAGIC ))

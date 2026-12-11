@@ -1,0 +1,418 @@
+-- Databricks notebook source
+-- MAGIC %python
+-- MAGIC # =====================================================================
+-- MAGIC # BLOCK A: PRODUCTION SPARK & DELTA LAKE ENGINE OPTIMIZATIONS
+-- MAGIC # =====================================================================
+-- MAGIC spark_configs = {
+-- MAGIC     "spark.sql.adaptive.enabled": "true",
+-- MAGIC     "spark.sql.adaptive.coalescePartitions.enabled": "true",
+-- MAGIC     "spark.sql.adaptive.advisoryPartitionSizeInBytes": "128MB",
+-- MAGIC     "spark.sql.adaptive.skewJoin.enabled": "true",
+-- MAGIC     "spark.sql.adaptive.skewJoin.skewedPartitionFactor": "3",
+-- MAGIC     "spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes": "64MB",
+-- MAGIC     "spark.sql.autoBroadcastJoinThreshold": str(64 * 1024 * 1024),  # 64 MB
+-- MAGIC     "spark.databricks.delta.optimizeWrite.enabled": "true",
+-- MAGIC     "spark.databricks.delta.autoCompact.enabled": "true",
+-- MAGIC }
+-- MAGIC
+-- MAGIC applied_configs = []
+-- MAGIC for k, v in spark_configs.items():
+-- MAGIC     try:
+-- MAGIC         spark.conf.set(k, v)
+-- MAGIC         applied_configs.append(k)
+-- MAGIC     except Exception:
+-- MAGIC         pass  # Serverless compute manages internal shuffle/AQE flags automatically
+-- MAGIC
+-- MAGIC print(f"✅ Block A Active ({len(applied_configs)}/{len(spark_configs)} Spark/Delta configs applied)")
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Gold Dimensions Load (SCD2)
+-- MAGIC %python
+-- MAGIC import uuid
+-- MAGIC import json
+-- MAGIC from datetime import datetime, timezone
+-- MAGIC from pyspark.sql import functions as F
+-- MAGIC
+-- MAGIC # 1. Job & Standalone Widgets
+-- MAGIC dbutils.widgets.text("batch_id", "")
+-- MAGIC dbutils.widgets.text("run_mode", "INCREMENTAL")
+-- MAGIC
+-- MAGIC passed_batch_id = dbutils.widgets.get("batch_id").strip()
+-- MAGIC run_mode = dbutils.widgets.get("run_mode").strip().upper() or "INCREMENTAL"
+-- MAGIC batch_id = passed_batch_id if passed_batch_id else f"BATCH_GOLD_DIM_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+-- MAGIC print(f"Starting Silver -> Gold Dimensions Load (12 Dims) | Batch: {batch_id} | Mode: {run_mode}")
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # HELPER: SCD TYPE 2 ENGINE (v1.2 Section 6.2)
+-- MAGIC # - Tracks business attributes only via _scd_hash
+-- MAGIC # - Maintains [effective_from, effective_to) with is_current = TRUE
+-- MAGIC # - Preserves surrogate_key = -1 Unknown Member
+-- MAGIC # ==============================================================================
+-- MAGIC def run_scd2_dimension(target_table, sk_col, bk_col, df_stage, business_cols, unknown_row_sql):
+-- MAGIC     if run_mode == "FULL_RELOAD" and spark.catalog.tableExists(target_table):
+-- MAGIC         spark.sql(f"DROP TABLE IF EXISTS {target_table}")
+-- MAGIC
+-- MAGIC     hash_expr = F.sha2(F.concat_ws("||", *[F.coalesce(F.col(c).cast("string"), F.lit("")) for c in business_cols]), 256)
+-- MAGIC     df_prep = (
+-- MAGIC         df_stage
+-- MAGIC         .withColumn("_scd_hash", hash_expr)
+-- MAGIC         .withColumn("_eff_ts", F.coalesce(F.col("_source_updated_at"), F.current_timestamp()))
+-- MAGIC     )
+-- MAGIC
+-- MAGIC     if not spark.catalog.tableExists(target_table):
+-- MAGIC         df_init = (
+-- MAGIC             df_prep
+-- MAGIC             .withColumn(sk_col, F.monotonically_increasing_id() + F.lit(1))
+-- MAGIC             .withColumn("effective_from", F.lit("1900-01-01 00:00:00").cast("timestamp"))
+-- MAGIC             .withColumn("effective_to", F.lit("9999-12-31 23:59:59").cast("timestamp"))
+-- MAGIC             .withColumn("is_current", F.lit(True))
+-- MAGIC             .withColumn("_gold_updated_at", F.current_timestamp())
+-- MAGIC             .drop("_source_updated_at", "_eff_ts")
+-- MAGIC         )
+-- MAGIC         ordered_cols = [sk_col] + [c for c in df_init.columns if c != sk_col]
+-- MAGIC         df_init.select(*ordered_cols).write.format("delta").mode("overwrite").saveAsTable(target_table)
+-- MAGIC         spark.sql(unknown_row_sql)
+-- MAGIC         return spark.table(target_table).count()
+-- MAGIC
+-- MAGIC     # Ensure Unknown Member exists
+-- MAGIC     unk_cnt = spark.sql(f"SELECT COUNT(*) AS c FROM {target_table} WHERE {sk_col} = -1").collect()[0]["c"]
+-- MAGIC     if unk_cnt == 0:
+-- MAGIC         spark.sql(unknown_row_sql)
+-- MAGIC
+-- MAGIC     df_current = spark.table(target_table).filter((F.col("is_current") == True) & (F.col(sk_col) != -1)).select(
+-- MAGIC         F.col(bk_col).alias("_cur_bk"),
+-- MAGIC         F.col("_scd_hash").alias("_cur_hash")
+-- MAGIC     )
+-- MAGIC
+-- MAGIC     df_diff = (
+-- MAGIC         df_prep.alias("s")
+-- MAGIC         .join(df_current.alias("c"), F.col(f"s.{bk_col}") == F.col("c._cur_bk"), "left")
+-- MAGIC         .filter(F.col("c._cur_bk").isNull() | (F.col("s._scd_hash") != F.col("c._cur_hash")))
+-- MAGIC         .cache()  # freeze version detection pre-MERGE; the changed_bks collect() below materializes it
+-- MAGIC     )
+-- MAGIC
+-- MAGIC     changed_bks = [r[bk_col] for r in df_diff.filter(F.col("_cur_bk").isNotNull()).select(bk_col).collect()]
+-- MAGIC     if changed_bks:
+-- MAGIC         df_diff.filter(F.col("_cur_bk").isNotNull()).select(bk_col, "_eff_ts").createOrReplaceTempView("tmp_scd2_expire")
+-- MAGIC         spark.sql(f"""
+-- MAGIC             MERGE INTO {target_table} AS t
+-- MAGIC             USING tmp_scd2_expire AS s
+-- MAGIC             ON t.{bk_col} = s.{bk_col} AND t.is_current = TRUE AND t.{sk_col} <> -1
+-- MAGIC             WHEN MATCHED THEN UPDATE SET
+-- MAGIC                 t.effective_to = s._eff_ts,
+-- MAGIC                 t.is_current = FALSE,
+-- MAGIC                 t._gold_updated_at = CURRENT_TIMESTAMP()
+-- MAGIC         """)
+-- MAGIC
+-- MAGIC     new_versions_cnt = df_diff.count()
+-- MAGIC     if new_versions_cnt > 0:
+-- MAGIC         max_sk = spark.sql(f"SELECT COALESCE(MAX({sk_col}), 0) AS m FROM {target_table}").collect()[0]["m"]
+-- MAGIC         max_sk = max(0, int(max_sk))
+-- MAGIC         df_inserts = (
+-- MAGIC             df_diff
+-- MAGIC             .withColumn(sk_col, F.monotonically_increasing_id() + F.lit(max_sk + 1))
+-- MAGIC             .withColumn("effective_from", F.when(F.col("_cur_bk").isNull(), F.lit("1900-01-01 00:00:00").cast("timestamp")).otherwise(F.col("_eff_ts")))
+-- MAGIC             .drop("_cur_bk", "_cur_hash")
+-- MAGIC             .withColumn("effective_to", F.lit("9999-12-31 23:59:59").cast("timestamp"))
+-- MAGIC             .withColumn("is_current", F.lit(True))
+-- MAGIC             .withColumn("_gold_updated_at", F.current_timestamp())
+-- MAGIC             .drop("_source_updated_at", "_eff_ts")
+-- MAGIC         )
+-- MAGIC         target_cols = spark.table(target_table).columns
+-- MAGIC         df_inserts.select(*target_cols).write.format("delta").mode("append").saveAsTable(target_table)
+-- MAGIC
+-- MAGIC     return spark.table(target_table).count()
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # HELPER: SCD TYPE 1 MERGE ENGINE
+-- MAGIC # ==============================================================================
+-- MAGIC def run_scd1_dimension(target_table, sk_col, bk_cols, df_stage, unknown_row_sql):
+-- MAGIC     if run_mode == "FULL_RELOAD" and spark.catalog.tableExists(target_table):
+-- MAGIC         spark.sql(f"DROP TABLE IF EXISTS {target_table}")
+-- MAGIC
+-- MAGIC     if not spark.catalog.tableExists(target_table):
+-- MAGIC         df_init = (
+-- MAGIC             df_stage
+-- MAGIC             .withColumn(sk_col, F.monotonically_increasing_id() + F.lit(1))
+-- MAGIC             .withColumn("_gold_updated_at", F.current_timestamp())
+-- MAGIC         )
+-- MAGIC         ordered_cols = [sk_col] + [c for c in df_init.columns if c != sk_col]
+-- MAGIC         df_init.select(*ordered_cols).write.format("delta").mode("overwrite").saveAsTable(target_table)
+-- MAGIC         spark.sql(unknown_row_sql)
+-- MAGIC         return spark.table(target_table).count()
+-- MAGIC
+-- MAGIC     unk_cnt = spark.sql(f"SELECT COUNT(*) AS c FROM {target_table} WHERE {sk_col} = -1").collect()[0]["c"]
+-- MAGIC     if unk_cnt == 0:
+-- MAGIC         spark.sql(unknown_row_sql)
+-- MAGIC
+-- MAGIC     max_sk = max(0, int(spark.sql(f"SELECT COALESCE(MAX({sk_col}), 0) AS m FROM {target_table}").collect()[0]["m"]))
+-- MAGIC     df_with_sk = (
+-- MAGIC         df_stage
+-- MAGIC         .withColumn("_new_sk", F.monotonically_increasing_id() + F.lit(max_sk + 1))
+-- MAGIC         .withColumn("_gold_updated_at", F.current_timestamp())
+-- MAGIC     )
+-- MAGIC     df_with_sk.createOrReplaceTempView("tmp_scd1_stage")
+-- MAGIC
+-- MAGIC     join_cond = " AND ".join([f"t.{k} = s.{k}" for k in bk_cols])
+-- MAGIC     non_key_cols = [c for c in df_stage.columns if c not in bk_cols]
+-- MAGIC     update_clause = ", ".join([f"t.{c} = s.{c}" for c in non_key_cols] + ["t._gold_updated_at = s._gold_updated_at"])
+-- MAGIC     insert_cols = ", ".join([sk_col] + df_stage.columns + ["_gold_updated_at"])
+-- MAGIC     insert_vals = ", ".join(["s._new_sk"] + [f"s.{c}" for c in df_stage.columns] + ["s._gold_updated_at"])
+-- MAGIC
+-- MAGIC     spark.sql(f"""
+-- MAGIC         MERGE INTO {target_table} AS t
+-- MAGIC         USING tmp_scd1_stage AS s
+-- MAGIC         ON {join_cond}
+-- MAGIC         WHEN MATCHED THEN UPDATE SET {update_clause}
+-- MAGIC         WHEN NOT MATCHED THEN INSERT ({insert_cols}) VALUES ({insert_vals})
+-- MAGIC     """)
+-- MAGIC     return spark.table(target_table).count()
+-- MAGIC
+-- MAGIC dim_summary = []
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 1. dim_date (Calendar 2020-01-01 to 2030-12-31 + Unknown -1)
+-- MAGIC # ==============================================================================
+-- MAGIC if run_mode == "FULL_RELOAD" or not spark.catalog.tableExists("retail_catalog.retail_gold.dim_date"):
+-- MAGIC     spark.sql("""
+-- MAGIC         CREATE OR REPLACE TABLE retail_catalog.retail_gold.dim_date AS
+-- MAGIC         SELECT
+-- MAGIC             CAST(DATE_FORMAT(d, 'yyyyMMdd') AS INT) AS date_key,
+-- MAGIC             d AS full_date,
+-- MAGIC             DAYOFWEEK(d) AS day_of_week,
+-- MAGIC             DATE_FORMAT(d, 'EEEE') AS day_name,
+-- MAGIC             DAY(d) AS day_of_month,
+-- MAGIC             WEEKOFYEAR(d) AS week_of_year,
+-- MAGIC             MONTH(d) AS month_num,
+-- MAGIC             DATE_FORMAT(d, 'MMMM') AS month_name,
+-- MAGIC             QUARTER(d) AS quarter_num,
+-- MAGIC             CONCAT('Q', QUARTER(d)) AS quarter_name,
+-- MAGIC             YEAR(d) AS year_num,
+-- MAGIC             CASE WHEN DAYOFWEEK(d) IN (1, 7) THEN TRUE ELSE FALSE END AS is_weekend
+-- MAGIC         FROM (
+-- MAGIC             SELECT EXPLODE(SEQUENCE(DATE '2020-01-01', DATE '2030-12-31', INTERVAL 1 DAY)) AS d
+-- MAGIC         )
+-- MAGIC         UNION ALL
+-- MAGIC         SELECT -1, DATE '1900-01-01', 0, 'Unknown', 0, 0, 0, 'Unknown', 0, 'Unknown', 1900, FALSE
+-- MAGIC     """)
+-- MAGIC dim_summary.append(("dim_date", "STATIC_CALENDAR", spark.table("retail_catalog.retail_gold.dim_date").count()))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 2. dim_customer (SCD Type 2)
+-- MAGIC # ==============================================================================
+-- MAGIC df_cust = spark.table("retail_catalog.retail_silver.silver_customers").select(
+-- MAGIC     "customer_id",
+-- MAGIC     "first_name",
+-- MAGIC     "last_name",
+-- MAGIC     F.concat_ws(" ", F.col("first_name"), F.col("last_name")).alias("full_name"),
+-- MAGIC     "email",
+-- MAGIC     "phone",
+-- MAGIC     "status",
+-- MAGIC     "created_at",
+-- MAGIC     "_source_updated_at"
+-- MAGIC )
+-- MAGIC cnt = run_scd2_dimension(
+-- MAGIC     "retail_catalog.retail_gold.dim_customer", "customer_key", "customer_id", df_cust,
+-- MAGIC     ["first_name", "last_name", "email", "phone", "status"],
+-- MAGIC     "INSERT INTO retail_catalog.retail_gold.dim_customer VALUES (-1, 'UNKNOWN', 'Unknown', 'Customer', 'Unknown Customer', 'unknown@retail.local', NULL, 'UNKNOWN', TIMESTAMP '1900-01-01 00:00:00', 'UNKNOWN', TIMESTAMP '1900-01-01 00:00:00', TIMESTAMP '9999-12-31 23:59:59', TRUE, CURRENT_TIMESTAMP())"
+-- MAGIC )
+-- MAGIC dim_summary.append(("dim_customer", "SCD_TYPE_2", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 3. dim_product (SCD Type 2 — Sellable Variant Grain + Parent Product Info)
+-- MAGIC # ==============================================================================
+-- MAGIC df_prod = (
+-- MAGIC     spark.table("retail_catalog.retail_silver.silver_product_variants").alias("v")
+-- MAGIC     .join(spark.table("retail_catalog.retail_silver.silver_products").alias("p"), "product_id", "left")
+-- MAGIC     .join(spark.table("retail_catalog.retail_silver.silver_categories").alias("c"), "category_id", "left")
+-- MAGIC     .join(spark.table("retail_catalog.retail_silver.silver_brands").alias("b"), "brand_id", "left")
+-- MAGIC     .select(
+-- MAGIC         F.col("v.variant_id"),
+-- MAGIC         F.col("v.product_id"),
+-- MAGIC         F.col("v.sku"),
+-- MAGIC         F.col("v.variant_name"),
+-- MAGIC         F.col("v.attributes").alias("variant_attributes"),
+-- MAGIC         F.col("v.is_active").alias("is_variant_active"),
+-- MAGIC         F.col("p.product_name"),
+-- MAGIC         F.col("p.status").alias("product_status"),
+-- MAGIC         F.col("p.category_id"),
+-- MAGIC         F.col("c.category_name"),
+-- MAGIC         F.col("p.brand_id"),
+-- MAGIC         F.col("b.brand_name"),
+-- MAGIC         F.greatest(F.col("v._source_updated_at"), F.col("p._source_updated_at")).alias("_source_updated_at")
+-- MAGIC     )
+-- MAGIC )
+-- MAGIC cnt = run_scd2_dimension(
+-- MAGIC     "retail_catalog.retail_gold.dim_product", "product_key", "variant_id", df_prod,
+-- MAGIC     ["sku", "variant_name", "variant_attributes", "is_variant_active", "product_name", "product_status", "category_id", "brand_id"],
+-- MAGIC     "INSERT INTO retail_catalog.retail_gold.dim_product VALUES (-1, 'UNKNOWN', 'UNKNOWN', 'UNKNOWN', 'Unknown Variant', '{}', FALSE, 'Unknown Product', 'UNKNOWN', 'UNKNOWN', 'Unknown Category', 'UNKNOWN', 'Unknown Brand', 'UNKNOWN', TIMESTAMP '1900-01-01 00:00:00', TIMESTAMP '9999-12-31 23:59:59', TRUE, CURRENT_TIMESTAMP())"
+-- MAGIC )
+-- MAGIC dim_summary.append(("dim_product", "SCD_TYPE_2", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 4. dim_supplier (SCD Type 2)
+-- MAGIC # ==============================================================================
+-- MAGIC df_sup = spark.table("retail_catalog.retail_silver.silver_suppliers").select(
+-- MAGIC     "supplier_id", "supplier_name", "email", "phone", "country_code", "status", "_source_updated_at"
+-- MAGIC )
+-- MAGIC cnt = run_scd2_dimension(
+-- MAGIC     "retail_catalog.retail_gold.dim_supplier", "supplier_key", "supplier_id", df_sup,
+-- MAGIC     ["supplier_name", "email", "phone", "country_code", "status"],
+-- MAGIC     "INSERT INTO retail_catalog.retail_gold.dim_supplier VALUES (-1, 'UNKNOWN', 'Unknown Supplier', NULL, NULL, 'UN', 'UNKNOWN', 'UNKNOWN', TIMESTAMP '1900-01-01 00:00:00', TIMESTAMP '9999-12-31 23:59:59', TRUE, CURRENT_TIMESTAMP())"
+-- MAGIC )
+-- MAGIC dim_summary.append(("dim_supplier", "SCD_TYPE_2", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 5. dim_warehouse (SCD Type 2)
+-- MAGIC # ==============================================================================
+-- MAGIC df_wh = spark.table("retail_catalog.retail_silver.silver_warehouses").select(
+-- MAGIC     "warehouse_id", "warehouse_code", "warehouse_name", "country_code", "city", "status", "_source_updated_at"
+-- MAGIC )
+-- MAGIC cnt = run_scd2_dimension(
+-- MAGIC     "retail_catalog.retail_gold.dim_warehouse", "warehouse_key", "warehouse_id", df_wh,
+-- MAGIC     ["warehouse_code", "warehouse_name", "country_code", "city", "status"],
+-- MAGIC     "INSERT INTO retail_catalog.retail_gold.dim_warehouse VALUES (-1, 'UNKNOWN', 'UNK', 'Unknown Warehouse', 'UN', 'Unknown', 'UNKNOWN', 'UNKNOWN', TIMESTAMP '1900-01-01 00:00:00', TIMESTAMP '9999-12-31 23:59:59', TRUE, CURRENT_TIMESTAMP())"
+-- MAGIC )
+-- MAGIC dim_summary.append(("dim_warehouse", "SCD_TYPE_2", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 6. dim_category (SCD Type 1)
+-- MAGIC # ==============================================================================
+-- MAGIC df_cat = (
+-- MAGIC     spark.table("retail_catalog.retail_silver.silver_categories").alias("c")
+-- MAGIC     .join(spark.table("retail_catalog.retail_silver.silver_categories").alias("p"), F.col("c.parent_category_id") == F.col("p.category_id"), "left")
+-- MAGIC     .select(
+-- MAGIC         F.col("c.category_id"),
+-- MAGIC         F.col("c.parent_category_id"),
+-- MAGIC         F.coalesce(F.col("p.category_name"), F.lit("Root")).alias("parent_category_name"),
+-- MAGIC         F.col("c.category_name"),
+-- MAGIC         F.col("c.description"),
+-- MAGIC         F.col("c.is_active")
+-- MAGIC     )
+-- MAGIC )
+-- MAGIC cnt = run_scd1_dimension(
+-- MAGIC     "retail_catalog.retail_gold.dim_category", "category_key", ["category_id"], df_cat,
+-- MAGIC     "INSERT INTO retail_catalog.retail_gold.dim_category VALUES (-1, 'UNKNOWN', NULL, 'Root', 'Unknown Category', NULL, FALSE, CURRENT_TIMESTAMP())"
+-- MAGIC )
+-- MAGIC dim_summary.append(("dim_category", "SCD_TYPE_1", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 7. dim_brand (SCD Type 1)
+-- MAGIC # ==============================================================================
+-- MAGIC df_br = spark.table("retail_catalog.retail_silver.silver_brands").select(
+-- MAGIC     "brand_id", "brand_name", "description", "is_active"
+-- MAGIC )
+-- MAGIC cnt = run_scd1_dimension(
+-- MAGIC     "retail_catalog.retail_gold.dim_brand", "brand_key", ["brand_id"], df_br,
+-- MAGIC     "INSERT INTO retail_catalog.retail_gold.dim_brand VALUES (-1, 'UNKNOWN', 'Unknown Brand', NULL, FALSE, CURRENT_TIMESTAMP())"
+-- MAGIC )
+-- MAGIC dim_summary.append(("dim_brand", "SCD_TYPE_1", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 8. dim_promotion (SCD Type 1 — Coupons)
+-- MAGIC # ==============================================================================
+-- MAGIC df_promo = spark.table("retail_catalog.retail_silver.silver_coupons").select(
+-- MAGIC     "coupon_id", "coupon_code", "discount_type", "discount_value", "start_date", "end_date", "usage_limit", "is_active"
+-- MAGIC )
+-- MAGIC cnt = run_scd1_dimension(
+-- MAGIC     "retail_catalog.retail_gold.dim_promotion", "promotion_key", ["coupon_id"], df_promo,
+-- MAGIC     "INSERT INTO retail_catalog.retail_gold.dim_promotion VALUES (-1, 'NO_COUPON', 'NONE', 'NONE', 0.00, TIMESTAMP '1900-01-01 00:00:00', TIMESTAMP '9999-12-31 23:59:59', NULL, FALSE, CURRENT_TIMESTAMP())"
+-- MAGIC )
+-- MAGIC dim_summary.append(("dim_promotion", "SCD_TYPE_1", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 9. dim_geography (SCD Type 1 — Conformed Countries & Cities)
+-- MAGIC # ==============================================================================
+-- MAGIC geo_sources = (
+-- MAGIC     spark.table("retail_catalog.retail_silver.silver_customer_addresses").select(F.upper("country_code").alias("country_code"), F.initcap(F.coalesce("city", F.lit("Unknown"))).alias("city"))
+-- MAGIC     .union(spark.table("retail_catalog.retail_silver.silver_warehouses").select(F.upper("country_code"), F.initcap(F.coalesce("city", F.lit("Unknown")))))
+-- MAGIC     .union(spark.table("retail_catalog.retail_silver.silver_suppliers").select(F.upper("country_code"), F.lit("Unknown")))
+-- MAGIC     .distinct()
+-- MAGIC     .withColumn("country_name",
+-- MAGIC         F.when(F.col("country_code") == "IN", F.lit("India"))
+-- MAGIC          .when(F.col("country_code") == "US", F.lit("United States"))
+-- MAGIC          .when(F.col("country_code") == "GB", F.lit("United Kingdom"))
+-- MAGIC          .when(F.col("country_code") == "DE", F.lit("Germany"))
+-- MAGIC          .when(F.col("country_code") == "FR", F.lit("France"))
+-- MAGIC          .otherwise(F.col("country_code"))
+-- MAGIC     )
+-- MAGIC     .withColumn("region_name",
+-- MAGIC         F.when(F.col("country_code") == "IN", F.lit("APAC"))
+-- MAGIC          .when(F.col("country_code") == "US", F.lit("North America"))
+-- MAGIC          .when(F.col("country_code").isin("GB", "DE", "FR", "NL", "ES", "IT"), F.lit("Europe"))
+-- MAGIC          .otherwise(F.lit("Global"))
+-- MAGIC     )
+-- MAGIC )
+-- MAGIC cnt = run_scd1_dimension(
+-- MAGIC     "retail_catalog.retail_gold.dim_geography", "geography_key", ["country_code", "city"], geo_sources,
+-- MAGIC     "INSERT INTO retail_catalog.retail_gold.dim_geography VALUES (-1, 'UN', 'Unknown', 'Unknown', 'Unknown', CURRENT_TIMESTAMP())"
+-- MAGIC )
+-- MAGIC dim_summary.append(("dim_geography", "SCD_TYPE_1", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 10. dim_currency (SCD Type 1 — Conformed Currencies)
+-- MAGIC # ==============================================================================
+-- MAGIC ccy_df = spark.sql("""
+-- MAGIC     SELECT 'USD' AS currency_code, 'US Dollar' AS currency_name, '$' AS currency_symbol, 2 AS minor_units
+-- MAGIC     UNION ALL SELECT 'INR', 'Indian Rupee', '₹', 2
+-- MAGIC     UNION ALL SELECT 'GBP', 'British Pound', '£', 2
+-- MAGIC     UNION ALL SELECT 'EUR', 'Euro', '€', 2
+-- MAGIC """)
+-- MAGIC cnt = run_scd1_dimension(
+-- MAGIC     "retail_catalog.retail_gold.dim_currency", "currency_key", ["currency_code"], ccy_df,
+-- MAGIC     "INSERT INTO retail_catalog.retail_gold.dim_currency VALUES (-1, 'UNK', 'Unknown Currency', '?', 2, CURRENT_TIMESTAMP())"
+-- MAGIC )
+-- MAGIC dim_summary.append(("dim_currency", "SCD_TYPE_1", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 11. dim_payment_method (SCD Type 1)
+-- MAGIC # ==============================================================================
+-- MAGIC pm_df = (
+-- MAGIC     spark.table("retail_catalog.retail_silver.silver_payments")
+-- MAGIC     .select(F.upper(F.trim("payment_method")).alias("payment_method_code"))
+-- MAGIC     .distinct()
+-- MAGIC     .withColumn("payment_method_name", F.initcap(F.regexp_replace("payment_method_code", "_", " ")))
+-- MAGIC )
+-- MAGIC cnt = run_scd1_dimension(
+-- MAGIC     "retail_catalog.retail_gold.dim_payment_method", "payment_method_key", ["payment_method_code"], pm_df,
+-- MAGIC     "INSERT INTO retail_catalog.retail_gold.dim_payment_method VALUES (-1, 'UNKNOWN', 'Unknown Payment Method', CURRENT_TIMESTAMP())"
+-- MAGIC )
+-- MAGIC dim_summary.append(("dim_payment_method", "SCD_TYPE_1", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 12. dim_carrier (SCD Type 1)
+-- MAGIC # ==============================================================================
+-- MAGIC car_df = (
+-- MAGIC     spark.table("retail_catalog.retail_silver.silver_shipments")
+-- MAGIC     .select(F.trim("carrier_name").alias("carrier_name"))
+-- MAGIC     .distinct()
+-- MAGIC     .withColumn("carrier_code", F.upper(F.regexp_replace("carrier_name", "[^A-Za-z0-9]", "_")))
+-- MAGIC )
+-- MAGIC cnt = run_scd1_dimension(
+-- MAGIC     "retail_catalog.retail_gold.dim_carrier", "carrier_key", ["carrier_name"], car_df,
+-- MAGIC     "INSERT INTO retail_catalog.retail_gold.dim_carrier VALUES (-1, 'Unknown Carrier', 'UNKNOWN', CURRENT_TIMESTAMP())"
+-- MAGIC )
+-- MAGIC dim_summary.append(("dim_carrier", "SCD_TYPE_1", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # SCD TYPE 2 INTEGRITY GATE (v1.2 Section 13: Strictly 1 current row per BK)
+-- MAGIC # ==============================================================================
+-- MAGIC for scd2_tbl, bk in [
+-- MAGIC     ("dim_customer", "customer_id"),
+-- MAGIC     ("dim_product", "variant_id"),
+-- MAGIC     ("dim_supplier", "supplier_id"),
+-- MAGIC     ("dim_warehouse", "warehouse_id")
+-- MAGIC ]:
+-- MAGIC     dup_cur = spark.sql(f"""
+-- MAGIC         SELECT {bk}, COUNT(*) AS cnt
+-- MAGIC         FROM retail_catalog.retail_gold.{scd2_tbl}
+-- MAGIC         WHERE is_current = TRUE AND {bk} <> 'UNKNOWN'
+-- MAGIC         GROUP BY {bk}
+-- MAGIC         HAVING COUNT(*) > 1
+-- MAGIC     """).count()
+-- MAGIC     if dup_cur > 0:
+-- MAGIC         raise RuntimeError(f"SCD2 Integrity Violation in {scd2_tbl}: {dup_cur} business keys have multiple current rows!")
+-- MAGIC
+-- MAGIC display(spark.createDataFrame(dim_summary, ["gold_dimension", "scd_policy", "total_rows"]))
+-- MAGIC dbutils.notebook.exit(json.dumps({"step": "01_Gold_Dimensions_Load", "batch_id": batch_id, "dimensions_loaded": len(dim_summary), "status": "SUCCESS"}))

@@ -1,0 +1,189 @@
+-- Databricks notebook source
+-- MAGIC %python
+-- MAGIC
+-- MAGIC ctx = dbutils.notebook.entry_point.getDbutils().notebook().getContext()
+-- MAGIC
+-- MAGIC api_url = ctx.apiUrl().getOrElse(None)
+-- MAGIC api_token = ctx.apiToken().getOrElse(None)
+-- MAGIC
+-- MAGIC print("Workspace URL available:", bool(api_url))
+-- MAGIC print("API token available:", bool(api_token))
+
+-- COMMAND ----------
+
+-- MAGIC %python
+-- MAGIC
+-- MAGIC import requests
+-- MAGIC
+-- MAGIC scope_name = "retail-project-scope"
+-- MAGIC
+-- MAGIC url = f"{api_url}/api/2.0/secrets/scopes/create"
+-- MAGIC
+-- MAGIC headers = {
+-- MAGIC     "Authorization": f"Bearer {api_token}",
+-- MAGIC     "Content-Type": "application/json"
+-- MAGIC }
+-- MAGIC
+-- MAGIC payload = {
+-- MAGIC     "scope": scope_name,
+-- MAGIC     "scope_backend_type": "DATABRICKS"
+-- MAGIC }
+-- MAGIC
+-- MAGIC response = requests.post(
+-- MAGIC     url,
+-- MAGIC     headers=headers,
+-- MAGIC     json=payload
+-- MAGIC )
+-- MAGIC
+-- MAGIC print("Status Code:", response.status_code)
+-- MAGIC print("Response:", response.text)
+
+-- COMMAND ----------
+
+-- MAGIC %py
+-- MAGIC dbutils.secrets.listScopes()
+-- MAGIC
+
+-- COMMAND ----------
+
+-- MAGIC %python
+-- MAGIC
+-- MAGIC import getpass
+-- MAGIC import requests
+-- MAGIC
+-- MAGIC db_password = getpass.getpass("Enter Supabase PostgreSQL password: ")
+-- MAGIC
+-- MAGIC url = f"{api_url}/api/2.0/secrets/put"
+-- MAGIC
+-- MAGIC payload = {
+-- MAGIC     "scope": "retail-project-scope",
+-- MAGIC     "key": "supabase-db-password",
+-- MAGIC     "string_value": db_password
+-- MAGIC }
+-- MAGIC
+-- MAGIC response = requests.post(
+-- MAGIC     url,
+-- MAGIC     headers=headers,
+-- MAGIC     json=payload
+-- MAGIC )
+-- MAGIC
+-- MAGIC print("Status Code:", response.status_code)
+-- MAGIC print("Secret stored:", response.status_code == 200)
+-- MAGIC
+-- MAGIC db_password = None
+
+-- COMMAND ----------
+
+-- MAGIC %python
+-- MAGIC
+-- MAGIC db_password = dbutils.secrets.get(
+-- MAGIC     scope="retail-project-scope",
+-- MAGIC     key="supabase-db-password"
+-- MAGIC )
+-- MAGIC
+-- MAGIC print("Secret retrieved:", bool(db_password))
+-- MAGIC print("Password length:", len(db_password))
+
+-- COMMAND ----------
+
+-- MAGIC %python
+-- MAGIC
+-- MAGIC import socket
+-- MAGIC
+-- MAGIC host = "aws-1-ap-southeast-1.pooler.supabase.com"
+-- MAGIC port = 5432
+-- MAGIC
+-- MAGIC try:
+-- MAGIC     with socket.create_connection((host, port), timeout=15):
+-- MAGIC         print("Session Pooler connection: SUCCESS")
+-- MAGIC except Exception as e:
+-- MAGIC     print("Session Pooler connection: FAILED")
+-- MAGIC     print("Error:", str(e))
+
+-- COMMAND ----------
+
+-- MAGIC %py
+-- MAGIC
+-- MAGIC pip install pg8000
+
+-- COMMAND ----------
+
+-- MAGIC %python
+-- MAGIC
+-- MAGIC import pg8000
+-- MAGIC
+-- MAGIC try:
+-- MAGIC     conn = pg8000.connect(
+-- MAGIC         host="aws-1-ap-southeast-1.pooler.supabase.com",
+-- MAGIC         port=5432,
+-- MAGIC         database="postgres",
+-- MAGIC         user="retail_databricks_reader.phpxkfombbslclhqayiy",
+-- MAGIC         password=dbutils.secrets.get(
+-- MAGIC             scope="retail-project-scope",
+-- MAGIC             key="supabase-db-password"
+-- MAGIC         ),
+-- MAGIC         ssl_context=True,
+-- MAGIC         timeout=15
+-- MAGIC     )
+-- MAGIC
+-- MAGIC     cursor = conn.cursor()
+-- MAGIC     cursor.execute("SELECT current_database(), current_user")
+-- MAGIC
+-- MAGIC     result = cursor.fetchone()
+-- MAGIC
+-- MAGIC     print("DATABASE CONNECTION: SUCCESS")
+-- MAGIC     print("Database:", result[0])
+-- MAGIC     print("User:", result[1])
+-- MAGIC
+-- MAGIC     cursor.close()
+-- MAGIC     conn.close()
+-- MAGIC
+-- MAGIC except Exception as e:
+-- MAGIC     print("DATABASE CONNECTION: FAILED")
+-- MAGIC     print(type(e).__name__, str(e))
+
+-- COMMAND ----------
+
+-- MAGIC %python
+-- MAGIC
+-- MAGIC import pg8000
+-- MAGIC
+-- MAGIC conn = None
+-- MAGIC
+-- MAGIC try:
+-- MAGIC     conn = pg8000.connect(
+-- MAGIC         host="aws-1-ap-southeast-1.pooler.supabase.com",
+-- MAGIC         port=5432,
+-- MAGIC         database="postgres",
+-- MAGIC         user="retail_databricks_reader.phpxkfombbslclhqayiy",
+-- MAGIC         password=dbutils.secrets.get(
+-- MAGIC             scope="retail-project-scope",
+-- MAGIC             key="supabase-db-password"
+-- MAGIC         ),
+-- MAGIC         ssl_context=True,
+-- MAGIC         timeout=15
+-- MAGIC     )
+-- MAGIC
+-- MAGIC     cursor = conn.cursor()
+-- MAGIC
+-- MAGIC     cursor.execute("SELECT COUNT(*) FROM public.customers")
+-- MAGIC     count = cursor.fetchone()[0]
+-- MAGIC
+-- MAGIC     print("CUSTOMERS TABLE CONNECTION: SUCCESS")
+-- MAGIC     print("Total Customers:", count)
+-- MAGIC
+-- MAGIC     cursor.execute("SELECT * FROM public.customers LIMIT 5")
+-- MAGIC     rows = cursor.fetchall()
+-- MAGIC
+-- MAGIC     print("\nSample Records:")
+-- MAGIC     for row in rows:
+-- MAGIC         print(row)
+-- MAGIC
+-- MAGIC     cursor.close()
+-- MAGIC
+-- MAGIC except Exception as e:
+-- MAGIC     print("FAILED:", type(e).__name__, str(e))
+-- MAGIC
+-- MAGIC finally:
+-- MAGIC     if conn:
+-- MAGIC         conn.close()

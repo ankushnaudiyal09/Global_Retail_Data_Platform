@@ -1,0 +1,324 @@
+-- Databricks notebook source
+-- MAGIC %python
+-- MAGIC # =====================================================================
+-- MAGIC # BLOCK A: PRODUCTION SPARK & DELTA LAKE ENGINE OPTIMIZATIONS
+-- MAGIC # =====================================================================
+-- MAGIC spark_configs = {
+-- MAGIC     "spark.sql.adaptive.enabled": "true",
+-- MAGIC     "spark.sql.adaptive.coalescePartitions.enabled": "true",
+-- MAGIC     "spark.sql.adaptive.advisoryPartitionSizeInBytes": "128MB",
+-- MAGIC     "spark.sql.adaptive.skewJoin.enabled": "true",
+-- MAGIC     "spark.sql.adaptive.skewJoin.skewedPartitionFactor": "3",
+-- MAGIC     "spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes": "64MB",
+-- MAGIC     "spark.sql.autoBroadcastJoinThreshold": str(64 * 1024 * 1024),  # 64 MB
+-- MAGIC     "spark.databricks.delta.optimizeWrite.enabled": "true",
+-- MAGIC     "spark.databricks.delta.autoCompact.enabled": "true",
+-- MAGIC }
+-- MAGIC
+-- MAGIC applied_configs = []
+-- MAGIC for k, v in spark_configs.items():
+-- MAGIC     try:
+-- MAGIC         spark.conf.set(k, v)
+-- MAGIC         applied_configs.append(k)
+-- MAGIC     except Exception:
+-- MAGIC         pass  # Serverless compute manages internal shuffle/AQE flags automatically
+-- MAGIC
+-- MAGIC print(f"✅ Block A Active ({len(applied_configs)}/{len(spark_configs)} Spark/Delta configs applied)")
+
+-- COMMAND ----------
+
+-- MAGIC %python
+-- MAGIC import uuid
+-- MAGIC import json
+-- MAGIC from datetime import datetime, timezone
+-- MAGIC from pyspark.sql import functions as F
+-- MAGIC from pyspark.sql.window import Window
+-- MAGIC
+-- MAGIC # 1. Job & Standalone Widgets
+-- MAGIC dbutils.widgets.text("batch_id", "")
+-- MAGIC dbutils.widgets.text("run_mode", "INCREMENTAL")
+-- MAGIC dbutils.widgets.text("table_parameters", "")
+-- MAGIC
+-- MAGIC passed_batch_id = dbutils.widgets.get("batch_id").strip()
+-- MAGIC run_mode = dbutils.widgets.get("run_mode").strip().upper() or "INCREMENTAL"
+-- MAGIC table_params_raw = dbutils.widgets.get("table_parameters").strip()
+-- MAGIC
+-- MAGIC batch_id = passed_batch_id if passed_batch_id else f"BATCH_SILVER_DB_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+-- MAGIC print(f"Starting Bronze -> Silver Entities Curation | Batch: {batch_id} | Mode: {run_mode}")
+-- MAGIC
+-- MAGIC # 2. Ensure Silver DQ / Quarantine Tables Exist
+-- MAGIC spark.sql("""
+-- MAGIC CREATE TABLE IF NOT EXISTS retail_catalog.retail_silver.silver_rejected_records (
+-- MAGIC     reject_id STRING NOT NULL,
+-- MAGIC     batch_id STRING NOT NULL,
+-- MAGIC     source_system STRING NOT NULL,
+-- MAGIC     source_table STRING NOT NULL,
+-- MAGIC     silver_table STRING NOT NULL,
+-- MAGIC     source_primary_key STRING,
+-- MAGIC     rule_id STRING,
+-- MAGIC     reject_reason STRING NOT NULL,
+-- MAGIC     raw_payload STRING,
+-- MAGIC     rejected_at TIMESTAMP NOT NULL
+-- MAGIC ) USING DELTA
+-- MAGIC """)
+-- MAGIC
+-- MAGIC spark.sql("""
+-- MAGIC CREATE TABLE IF NOT EXISTS retail_catalog.retail_silver.silver_data_quality_issues (
+-- MAGIC     issue_id STRING NOT NULL,
+-- MAGIC     batch_id STRING NOT NULL,
+-- MAGIC     source_table STRING NOT NULL,
+-- MAGIC     silver_table STRING NOT NULL,
+-- MAGIC     source_primary_key STRING,
+-- MAGIC     severity STRING NOT NULL,
+-- MAGIC     rule_name STRING NOT NULL,
+-- MAGIC     issue_description STRING NOT NULL,
+-- MAGIC     owner STRING,
+-- MAGIC     issue_status STRING NOT NULL,
+-- MAGIC     detected_at TIMESTAMP NOT NULL
+-- MAGIC ) USING DELTA
+-- MAGIC """)
+-- MAGIC
+-- MAGIC # 3. Load Metadata (From Job Parameter or Control Tables)
+-- MAGIC if table_params_raw:
+-- MAGIC     table_configs = json.loads(table_params_raw)
+-- MAGIC else:
+-- MAGIC     rows = spark.sql("""
+-- MAGIC         SELECT
+-- MAGIC             table_config_id,
+-- MAGIC             source_table,
+-- MAGIC             bronze_schema,
+-- MAGIC             bronze_table,
+-- MAGIC             CONCAT('silver_', source_table) AS silver_table,
+-- MAGIC             load_type,
+-- MAGIC             primary_key_columns,
+-- MAGIC             watermark_column
+-- MAGIC         FROM retail_catalog.retail_control.meta_table_config
+-- MAGIC         WHERE source_id = 'SRC_SUPABASE'
+-- MAGIC           AND is_active = TRUE
+-- MAGIC         ORDER BY source_table
+-- MAGIC     """).collect()
+-- MAGIC     table_configs = [r.asDict() for r in rows]
+-- MAGIC
+-- MAGIC col_configs_rows = spark.sql("""
+-- MAGIC     SELECT
+-- MAGIC         table_config_id,
+-- MAGIC         source_column,
+-- MAGIC         target_column,
+-- MAGIC         source_data_type,
+-- MAGIC         target_data_type,
+-- MAGIC         is_primary_key,
+-- MAGIC         is_nullable
+-- MAGIC     FROM retail_catalog.retail_control.meta_column_config
+-- MAGIC     WHERE is_active = TRUE
+-- MAGIC """).collect()
+-- MAGIC
+-- MAGIC cols_by_table = {}
+-- MAGIC for c in col_configs_rows:
+-- MAGIC     cols_by_table.setdefault(c["table_config_id"], []).append(c)
+-- MAGIC
+-- MAGIC def map_spark_type(src_type_str, target_type_str):
+-- MAGIC     st = (src_type_str or "").strip().lower()
+-- MAGIC     tt = (target_type_str or "STRING").strip().upper()
+-- MAGIC     if "numeric" in st or "decimal" in st or tt.startswith("DECIMAL") or tt.startswith("NUMERIC"):
+-- MAGIC         return tt.replace("NUMERIC", "DECIMAL") if "(" in tt else "DECIMAL(18,3)"
+-- MAGIC     if tt in ("UUID", "VARCHAR", "TEXT", "CHAR", "BPCHAR", "JSONB", "STRING"):
+-- MAGIC         return "STRING"
+-- MAGIC     if tt in ("BOOL", "BOOLEAN"):
+-- MAGIC         return "BOOLEAN"
+-- MAGIC     if tt in ("TIMESTAMPTZ", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE"):
+-- MAGIC         return "TIMESTAMP"
+-- MAGIC     if tt in ("INT2", "SMALLINT"):
+-- MAGIC         return "SMALLINT"
+-- MAGIC     if tt in ("INT", "INT4", "INTEGER"):
+-- MAGIC         return "INT"
+-- MAGIC     if tt in ("INT8", "BIGINT"):
+-- MAGIC         return "BIGINT"
+-- MAGIC     return "STRING"
+-- MAGIC
+-- MAGIC summary = []
+-- MAGIC failed_tables = []
+-- MAGIC
+-- MAGIC for cfg in table_configs:
+-- MAGIC     run_id = f"RUN_{uuid.uuid4().hex[:12]}"
+-- MAGIC     start_ts = datetime.now(timezone.utc)
+-- MAGIC     tbl_id = cfg["table_config_id"]
+-- MAGIC     src_table = cfg["source_table"]
+-- MAGIC     bronze_schema = cfg.get("bronze_schema", "retail_bronze")
+-- MAGIC     bronze_tbl = f"retail_catalog.{bronze_schema}.{cfg['bronze_table']}"
+-- MAGIC     silver_name = cfg.get("silver_table", f"silver_{src_table}")
+-- MAGIC     silver_tbl = f"retail_catalog.retail_silver.{silver_name}"
+-- MAGIC     pk_cols = list(cfg["primary_key_columns"])
+-- MAGIC     wm_col = cfg["watermark_column"]
+-- MAGIC     col_defs = cols_by_table.get(tbl_id, [])
+-- MAGIC
+-- MAGIC     try:
+-- MAGIC         df_bronze = spark.table(bronze_tbl)
+-- MAGIC         total_bronze = df_bronze.count()
+-- MAGIC
+-- MAGIC         if total_bronze == 0:
+-- MAGIC             print(f"[SKIP]    {silver_name:<35} -> Bronze empty (0 rows)")
+-- MAGIC             summary.append((src_table, silver_name, 0, 0, 0, "SKIPPED_EMPTY"))
+-- MAGIC             continue
+-- MAGIC
+-- MAGIC         # 4. Metadata-Driven Type Casting & Standardization
+-- MAGIC         select_exprs = []
+-- MAGIC         business_col_names = []
+-- MAGIC         not_null_cols = []
+-- MAGIC
+-- MAGIC         for c in col_defs:
+-- MAGIC             src_c = c["source_column"]
+-- MAGIC             tgt_c = c["target_column"]
+-- MAGIC             spark_t = map_spark_type(c["source_data_type"], c["target_data_type"])
+-- MAGIC             business_col_names.append(tgt_c)
+-- MAGIC             if not c["is_nullable"]:
+-- MAGIC                 not_null_cols.append(tgt_c)
+-- MAGIC
+-- MAGIC             if src_c not in df_bronze.columns:
+-- MAGIC                 select_exprs.append(F.lit(None).cast(spark_t).alias(tgt_c))
+-- MAGIC             elif spark_t == "STRING":
+-- MAGIC                 expr = F.trim(F.col(src_c).cast("string"))
+-- MAGIC                 if tgt_c == "email":
+-- MAGIC                     expr = F.lower(expr)
+-- MAGIC                 elif tgt_c in ("currency_code", "country_code"):
+-- MAGIC                     expr = F.upper(expr)
+-- MAGIC                 select_exprs.append(expr.alias(tgt_c))
+-- MAGIC             else:
+-- MAGIC                 select_exprs.append(F.col(src_c).cast(spark_t).alias(tgt_c))
+-- MAGIC
+-- MAGIC         df_typed = df_bronze.select(
+-- MAGIC             *select_exprs,
+-- MAGIC             F.col("_source_system"),
+-- MAGIC             F.col("_source_table"),
+-- MAGIC             F.col("_batch_id").alias("_bronze_batch_id"),
+-- MAGIC             F.col("_ingested_at"),
+-- MAGIC             (F.col(wm_col).cast("timestamp") if wm_col in [c["source_column"] for c in col_defs] else F.lit(None).cast("timestamp")).alias("_source_updated_at")
+-- MAGIC         )
+-- MAGIC
+-- MAGIC         # 5. Deterministic Deduplication
+-- MAGIC         window_spec = Window.partitionBy(*[F.col(k) for k in pk_cols]).orderBy(
+-- MAGIC             F.col("_source_updated_at").desc_nulls_last(),
+-- MAGIC             F.col("_ingested_at").desc_nulls_last()
+-- MAGIC         )
+-- MAGIC         df_dedup = (
+-- MAGIC             df_typed
+-- MAGIC             .withColumn("_rn", F.row_number().over(window_spec))
+-- MAGIC             .filter(F.col("_rn") == 1)
+-- MAGIC             .drop("_rn")
+-- MAGIC         )
+-- MAGIC
+-- MAGIC         # 6. Unified 11-Column Silver Technical Metadata + Blocking DQ Rules
+-- MAGIC         pk_expr = (
+-- MAGIC             F.col(pk_cols[0]).cast("string")
+-- MAGIC             if len(pk_cols) == 1
+-- MAGIC             else F.to_json(F.struct(*[F.col(k) for k in pk_cols]))
+-- MAGIC         )
+-- MAGIC         hash_inputs = [F.coalesce(F.col(c).cast("string"), F.lit("")) for c in business_col_names]
+-- MAGIC
+-- MAGIC         null_checks = [F.when(F.col(c).isNull(), F.lit(f"NULL_{c}")) for c in not_null_cols if c in business_col_names]
+-- MAGIC
+-- MAGIC         if src_table == "product_reviews":
+-- MAGIC             null_checks.append(F.when((F.col("rating") < 1) | (F.col("rating") > 5), F.lit("INVALID_RATING_RANGE")))
+-- MAGIC         elif src_table == "order_items":
+-- MAGIC             null_checks.append(F.when(F.col("quantity") <= 0, F.lit("NON_POSITIVE_QTY")))
+-- MAGIC         elif src_table == "purchase_order_items":
+-- MAGIC             null_checks.append(F.when(F.col("ordered_qty") <= 0, F.lit("NON_POSITIVE_ORDERED_QTY")))
+-- MAGIC         elif src_table == "inventory":
+-- MAGIC             null_checks.append(F.when((F.col("available_qty") < 0) | (F.col("reserved_qty") < 0) | (F.col("damaged_qty") < 0), F.lit("NEGATIVE_INVENTORY_BUCKET")))
+-- MAGIC         elif src_table == "goods_receipt_items":
+-- MAGIC             null_checks.append(F.when(F.col("accepted_qty") + F.col("damaged_qty") != F.col("received_qty"), F.lit("RECEIPT_QTY_MISMATCH")))
+-- MAGIC
+-- MAGIC         dq_reasons_col = F.concat_ws(";", *null_checks) if null_checks else F.lit("")
+-- MAGIC
+-- MAGIC         df_evaluated = (
+-- MAGIC             df_dedup
+-- MAGIC             .withColumn("_source_primary_key", pk_expr)
+-- MAGIC             .withColumn("_silver_processed_at", F.current_timestamp())
+-- MAGIC             .withColumn("_record_hash", F.sha2(F.concat_ws("||", *hash_inputs), 256))
+-- MAGIC             .withColumn("_dq_reason_raw", dq_reasons_col)
+-- MAGIC             .withColumn("_is_valid", F.length(F.col("_dq_reason_raw")) == 0)
+-- MAGIC             .withColumn("_dq_status", F.when(F.col("_is_valid"), F.lit("VALID")).otherwise(F.lit("REJECTED")))
+-- MAGIC             .withColumn("_dq_reason", F.when(F.col("_is_valid"), F.lit(None).cast("string")).otherwise(F.col("_dq_reason_raw")))
+-- MAGIC             .drop("_dq_reason_raw")
+-- MAGIC         )
+-- MAGIC
+-- MAGIC         df_valid = df_evaluated.filter(F.col("_is_valid") == True)
+-- MAGIC         df_rejected = df_evaluated.filter(F.col("_is_valid") == False)
+-- MAGIC
+-- MAGIC         valid_count = df_valid.count()
+-- MAGIC         rejected_count = df_rejected.count()
+-- MAGIC
+-- MAGIC         if rejected_count > 0:
+-- MAGIC             df_rej_log = df_rejected.select(
+-- MAGIC                 F.expr("uuid()").alias("reject_id"),
+-- MAGIC                 F.lit(batch_id).alias("batch_id"),
+-- MAGIC                 F.col("_source_system").alias("source_system"),
+-- MAGIC                 F.col("_source_table").alias("source_table"),
+-- MAGIC                 F.lit(silver_name).alias("silver_table"),
+-- MAGIC                 F.col("_source_primary_key").alias("source_primary_key"),
+-- MAGIC                 F.lit("DQ_BLOCKING_RULE").alias("rule_id"),
+-- MAGIC                 F.col("_dq_reason").alias("reject_reason"),
+-- MAGIC                 F.to_json(F.struct(*[F.col(c) for c in business_col_names])).alias("raw_payload"),
+-- MAGIC                 F.current_timestamp().alias("rejected_at")
+-- MAGIC             )
+-- MAGIC             df_rej_log.write.format("delta").mode("append").saveAsTable("retail_catalog.retail_silver.silver_rejected_records")
+-- MAGIC
+-- MAGIC         # 7. Idempotent MERGE into Silver Target Table
+-- MAGIC         if run_mode == "FULL_RELOAD" or not spark.catalog.tableExists(silver_tbl):
+-- MAGIC             df_valid.write.format("delta").mode("overwrite").option("overwriteSchema", "true").saveAsTable(silver_tbl)
+-- MAGIC         else:
+-- MAGIC             df_valid.createOrReplaceTempView("tmp_silver_stage")
+-- MAGIC             merge_cond = " AND ".join([f"target.{k} = source.{k}" for k in pk_cols])
+-- MAGIC             all_cols = df_valid.columns
+-- MAGIC             update_set = ", ".join([f"target.{c} = source.{c}" for c in all_cols if c not in pk_cols])
+-- MAGIC             insert_cols = ", ".join(all_cols)
+-- MAGIC             insert_vals = ", ".join([f"source.{c}" for c in all_cols])
+-- MAGIC
+-- MAGIC             spark.sql(f"""
+-- MAGIC                 MERGE INTO {silver_tbl} AS target
+-- MAGIC                 USING tmp_silver_stage AS source
+-- MAGIC                 ON {merge_cond}
+-- MAGIC                 WHEN MATCHED AND target._record_hash <> source._record_hash THEN
+-- MAGIC                     UPDATE SET {update_set}
+-- MAGIC                 WHEN NOT MATCHED THEN
+-- MAGIC                     INSERT ({insert_cols}) VALUES ({insert_vals})
+-- MAGIC             """)
+-- MAGIC
+-- MAGIC         end_ts = datetime.now(timezone.utc)
+-- MAGIC         spark.sql(f"""
+-- MAGIC             INSERT INTO retail_catalog.retail_control.meta_pipeline_run_log
+-- MAGIC             VALUES (
+-- MAGIC                 '{run_id}', 'PIPE_SILVER_CURATION', '{tbl_id}', '{batch_id}',
+-- MAGIC                 TIMESTAMP '{start_ts.strftime('%Y-%m-%d %H:%M:%S.%f')}',
+-- MAGIC                 TIMESTAMP '{end_ts.strftime('%Y-%m-%d %H:%M:%S.%f')}',
+-- MAGIC                 'SUCCESS', {total_bronze}, {valid_count}, {rejected_count}, NULL, 0, CURRENT_TIMESTAMP()
+-- MAGIC             )
+-- MAGIC         """)
+-- MAGIC
+-- MAGIC         summary.append((src_table, silver_name, total_bronze, valid_count, rejected_count, "SUCCESS"))
+-- MAGIC         print(f"[SUCCESS] {silver_name:<35} | Valid: {valid_count} | Rejected: {rejected_count}")
+-- MAGIC
+-- MAGIC     except Exception as e:
+-- MAGIC         end_ts = datetime.now(timezone.utc)
+-- MAGIC         err_msg = str(e).replace("'", "''")[:500]
+-- MAGIC         failed_tables.append(silver_name)
+-- MAGIC         spark.sql(f"""
+-- MAGIC             INSERT INTO retail_catalog.retail_control.meta_pipeline_run_log
+-- MAGIC             VALUES (
+-- MAGIC                 '{run_id}', 'PIPE_SILVER_CURATION', '{tbl_id}', '{batch_id}',
+-- MAGIC                 TIMESTAMP '{start_ts.strftime('%Y-%m-%d %H:%M:%S.%f')}',
+-- MAGIC                 TIMESTAMP '{end_ts.strftime('%Y-%m-%d %H:%M:%S.%f')}',
+-- MAGIC                 'FAILED', 0, 0, 0, '{err_msg}', 0, CURRENT_TIMESTAMP()
+-- MAGIC             )
+-- MAGIC         """)
+-- MAGIC         summary.append((src_table, silver_name, 0, 0, 0, f"FAILED: {err_msg[:80]}"))
+-- MAGIC         print(f"[FAILED]  {silver_name:<35} -> {err_msg[:120]}")
+-- MAGIC
+-- MAGIC display(spark.createDataFrame(summary, ["source_table", "silver_table", "bronze_rows", "valid_rows", "rejected_rows", "status"]))
+-- MAGIC
+-- MAGIC if failed_tables:
+-- MAGIC     raise RuntimeError(f"Silver Curation failed for tables: {failed_tables}")
+-- MAGIC
+-- MAGIC dbutils.notebook.exit(json.dumps({"step": "01_Silver_Entities_Curation", "batch_id": batch_id, "tables_curated": len(summary), "status": "SUCCESS"}))
+
+-- COMMAND ----------
+

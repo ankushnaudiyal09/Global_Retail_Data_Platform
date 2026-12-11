@@ -1,0 +1,369 @@
+-- Databricks notebook source
+-- MAGIC %python
+-- MAGIC import uuid
+-- MAGIC import json
+-- MAGIC from datetime import datetime, timezone
+-- MAGIC from pyspark.sql import functions as F
+-- MAGIC from pyspark.sql.window import Window
+-- MAGIC
+-- MAGIC # 1. Job & Standalone Widgets
+-- MAGIC dbutils.widgets.text("batch_id", "")
+-- MAGIC dbutils.widgets.text("run_mode", "INCREMENTAL")
+-- MAGIC dbutils.widgets.text("table_parameters", "")
+-- MAGIC
+-- MAGIC passed_batch_id = dbutils.widgets.get("batch_id").strip()
+-- MAGIC run_mode = dbutils.widgets.get("run_mode").strip().upper() or "INCREMENTAL"
+-- MAGIC
+-- MAGIC batch_id = passed_batch_id if passed_batch_id else f"BATCH_SILVER_VOL_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+-- MAGIC print(f"Starting Bronze -> Silver Feeds & Reconciliation | Batch: {batch_id} | Mode: {run_mode}")
+-- MAGIC
+-- MAGIC # 2. Ensure Reconciliation & DQ Output Tables Exist
+-- MAGIC spark.sql("""
+-- MAGIC CREATE TABLE IF NOT EXISTS retail_catalog.retail_silver.silver_reconciliation_results (
+-- MAGIC     reconciliation_id STRING NOT NULL,
+-- MAGIC     batch_id STRING NOT NULL,
+-- MAGIC     feed_name STRING NOT NULL,
+-- MAGIC     feed_primary_key STRING NOT NULL,
+-- MAGIC     neon_target_table STRING NOT NULL,
+-- MAGIC     neon_matched_key STRING,
+-- MAGIC     reconciliation_status STRING NOT NULL,
+-- MAGIC     comparison_field STRING,
+-- MAGIC     feed_value STRING,
+-- MAGIC     neon_value STRING,
+-- MAGIC     variance_amount DECIMAL(18,3),
+-- MAGIC     disposition STRING NOT NULL,
+-- MAGIC     reconciled_at TIMESTAMP NOT NULL
+-- MAGIC ) USING DELTA
+-- MAGIC """)
+-- MAGIC
+-- MAGIC spark.sql("""
+-- MAGIC CREATE TABLE IF NOT EXISTS retail_catalog.retail_silver.silver_rejected_records (
+-- MAGIC     reject_id STRING NOT NULL,
+-- MAGIC     batch_id STRING NOT NULL,
+-- MAGIC     source_system STRING NOT NULL,
+-- MAGIC     source_table STRING NOT NULL,
+-- MAGIC     silver_table STRING NOT NULL,
+-- MAGIC     source_primary_key STRING,
+-- MAGIC     rule_id STRING,
+-- MAGIC     reject_reason STRING NOT NULL,
+-- MAGIC     raw_payload STRING,
+-- MAGIC     rejected_at TIMESTAMP NOT NULL
+-- MAGIC ) USING DELTA
+-- MAGIC """)
+-- MAGIC
+-- MAGIC def get_src_updated_col(df):
+-- MAGIC     if "_source_updated_at" in df.columns:
+-- MAGIC         return F.col("_source_updated_at").cast("timestamp")
+-- MAGIC     elif "source_updated_at" in df.columns:
+-- MAGIC         return F.col("source_updated_at").cast("timestamp")
+-- MAGIC     return F.lit(None).cast("timestamp")
+-- MAGIC
+-- MAGIC def dedup_df(df, pk_cols):
+-- MAGIC     w = Window.partitionBy(*pk_cols).orderBy(F.col("_source_updated_at").desc_nulls_last(), F.col("_ingested_at").desc())
+-- MAGIC     return df.withColumn("_rn", F.row_number().over(w)).filter(F.col("_rn") == 1).drop("_rn")
+-- MAGIC
+-- MAGIC def add_silver_tech_cols(df, source_table_name, pk_expr, hash_cols, dq_expr):
+-- MAGIC     hash_inputs = [F.coalesce(F.col(c).cast("string"), F.lit("")) for c in hash_cols]
+-- MAGIC     return (
+-- MAGIC         df
+-- MAGIC         .withColumn("_source_system", F.lit("SRC_VOLUME"))
+-- MAGIC         .withColumn("_source_table", F.lit(source_table_name))
+-- MAGIC         .withColumn("_source_primary_key", pk_expr)
+-- MAGIC         .withColumn("_bronze_batch_id", F.col("_batch_id"))
+-- MAGIC         .withColumn("_silver_processed_at", F.current_timestamp())
+-- MAGIC         .withColumn("_record_hash", F.sha2(F.concat_ws("||", *hash_inputs), 256))
+-- MAGIC         .withColumn("_dq_reason_raw", dq_expr)
+-- MAGIC         .withColumn("_is_valid", F.length(F.col("_dq_reason_raw")) == 0)
+-- MAGIC         .withColumn("_dq_status", F.when(F.col("_is_valid"), F.lit("VALID")).otherwise(F.lit("REJECTED")))
+-- MAGIC         .withColumn("_dq_reason", F.when(F.col("_is_valid"), F.lit(None).cast("string")).otherwise(F.col("_dq_reason_raw")))
+-- MAGIC         .drop("_dq_reason_raw", "_batch_id")
+-- MAGIC     )
+-- MAGIC
+-- MAGIC def write_silver_merge(df_valid, silver_tbl, pk_cols):
+-- MAGIC     if run_mode == "FULL_RELOAD" or not spark.catalog.tableExists(silver_tbl):
+-- MAGIC         df_valid.write.format("delta").mode("overwrite").option("overwriteSchema", "true").saveAsTable(silver_tbl)
+-- MAGIC     else:
+-- MAGIC         df_valid.createOrReplaceTempView("tmp_feed_stage")
+-- MAGIC         merge_cond = " AND ".join([f"target.{k} = source.{k}" for k in pk_cols])
+-- MAGIC         all_cols = df_valid.columns
+-- MAGIC         update_set = ", ".join([f"target.{c} = source.{c}" for c in all_cols if c not in pk_cols])
+-- MAGIC         insert_cols = ", ".join(all_cols)
+-- MAGIC         insert_vals = ", ".join([f"source.{c}" for c in all_cols])
+-- MAGIC         spark.sql(f"""
+-- MAGIC             MERGE INTO {silver_tbl} AS target
+-- MAGIC             USING tmp_feed_stage AS source
+-- MAGIC             ON {merge_cond}
+-- MAGIC             WHEN MATCHED AND target._record_hash <> source._record_hash THEN
+-- MAGIC                 UPDATE SET {update_set}
+-- MAGIC             WHEN NOT MATCHED THEN
+-- MAGIC                 INSERT ({insert_cols}) VALUES ({insert_vals})
+-- MAGIC         """)
+-- MAGIC
+-- MAGIC summary = []
+-- MAGIC recon_dfs = []
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # FEED 1: Supplier Master -> silver_supplier_master_feed
+-- MAGIC # ==============================================================================
+-- MAGIC df_sm_raw = spark.table("retail_catalog.retail_bronze.bronze_file_supplier_master")
+-- MAGIC if df_sm_raw.count() > 0:
+-- MAGIC     df_sm_sel = df_sm_raw.select(
+-- MAGIC         F.trim(F.col("external_supplier_id")).alias("external_supplier_id"),
+-- MAGIC         F.trim(F.col("supplier_name")).alias("supplier_name"),
+-- MAGIC         F.lower(F.trim(F.col("email"))).alias("email"),
+-- MAGIC         F.trim(F.col("phone")).alias("phone"),
+-- MAGIC         F.upper(F.trim(F.col("country_code"))).alias("country_code"),
+-- MAGIC         F.trim(F.col("city")).alias("city"),
+-- MAGIC         F.upper(F.trim(F.col("supplier_status"))).alias("supplier_status"),
+-- MAGIC         get_src_updated_col(df_sm_raw).alias("_source_updated_at"),
+-- MAGIC         F.col("_ingested_at"),
+-- MAGIC         F.col("_batch_id")
+-- MAGIC     )
+-- MAGIC     df_sm = dedup_df(df_sm_sel, ["external_supplier_id"])
+-- MAGIC     dq_sm = F.concat_ws(";", F.when(F.col("external_supplier_id").isNull(), F.lit("NULL_EXT_SUPPLIER_ID")), F.when(F.col("supplier_name").isNull(), F.lit("NULL_SUPPLIER_NAME")))
+-- MAGIC     df_sm_curated = add_silver_tech_cols(df_sm, "bronze_file_supplier_master", F.col("external_supplier_id"), ["external_supplier_id", "supplier_name", "email", "phone", "country_code", "city", "supplier_status"], dq_sm)
+-- MAGIC     df_sm_valid = df_sm_curated.filter(F.col("_is_valid"))
+-- MAGIC     write_silver_merge(df_sm_valid, "retail_catalog.retail_silver.silver_supplier_master_feed", ["external_supplier_id"])
+-- MAGIC     summary.append(("FILE_SUPPLIER_MASTER", "silver_supplier_master_feed", df_sm_raw.count(), df_sm_valid.count(), "SUCCESS"))
+-- MAGIC
+-- MAGIC     neon_sup = spark.table("retail_catalog.retail_silver.silver_suppliers").select("supplier_id", "supplier_name", "status")
+-- MAGIC     rec_sm = (
+-- MAGIC         df_sm_valid.alias("f")
+-- MAGIC         .join(neon_sup.alias("n"), F.col("f.external_supplier_id") == F.col("n.supplier_id"), "left")
+-- MAGIC         .select(
+-- MAGIC             F.expr("uuid()").alias("reconciliation_id"),
+-- MAGIC             F.lit(batch_id).alias("batch_id"),
+-- MAGIC             F.lit("silver_supplier_master_feed").alias("feed_name"),
+-- MAGIC             F.col("f.external_supplier_id").alias("feed_primary_key"),
+-- MAGIC             F.lit("silver_suppliers").alias("neon_target_table"),
+-- MAGIC             F.col("n.supplier_id").alias("neon_matched_key"),
+-- MAGIC             F.when(F.col("n.supplier_id").isNull(), F.lit("UNMATCHED_NEW_SUPPLIER"))
+-- MAGIC              .when(F.upper(F.col("f.supplier_status")) != F.upper(F.col("n.status")), F.lit("CONFLICT_STATUS"))
+-- MAGIC              .otherwise(F.lit("MATCHED")).alias("reconciliation_status"),
+-- MAGIC             F.lit("status").alias("comparison_field"),
+-- MAGIC             F.col("f.supplier_status").alias("feed_value"),
+-- MAGIC             F.col("n.status").alias("neon_value"),
+-- MAGIC             F.lit(None).cast("decimal(18,3)").alias("variance_amount"),
+-- MAGIC             F.when(F.col("n.supplier_id").isNull(), F.lit("PENDING_MDM_ONBOARDING")).otherwise(F.lit("NO_ACTION")).alias("disposition"),
+-- MAGIC             F.current_timestamp().alias("reconciled_at")
+-- MAGIC         )
+-- MAGIC     )
+-- MAGIC     recon_dfs.append(rec_sm)
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # FEED 2: Supplier Product Catalogue -> silver_supplier_catalogue
+-- MAGIC # ==============================================================================
+-- MAGIC df_sc_raw = spark.table("retail_catalog.retail_bronze.bronze_file_supplier_catalogue")
+-- MAGIC if df_sc_raw.count() > 0:
+-- MAGIC     df_sc_sel = df_sc_raw.select(
+-- MAGIC         F.trim(F.col("external_supplier_id")).alias("external_supplier_id"),
+-- MAGIC         F.trim(F.col("supplier_sku")).alias("supplier_sku"),
+-- MAGIC         F.trim(F.col("sku")).alias("sku"),
+-- MAGIC         F.trim(F.col("product_description")).alias("product_description"),
+-- MAGIC         F.col("unit_cost").cast("decimal(18,2)").alias("unit_cost"),
+-- MAGIC         F.upper(F.trim(F.col("currency_code"))).alias("currency_code"),
+-- MAGIC         F.col("minimum_order_qty").cast("decimal(18,3)").alias("minimum_order_qty"),
+-- MAGIC         F.col("lead_time_days").cast("int").alias("lead_time_days"),
+-- MAGIC         F.col("is_available").cast("boolean").alias("is_available"),
+-- MAGIC         get_src_updated_col(df_sc_raw).alias("_source_updated_at"),
+-- MAGIC         F.col("_ingested_at"),
+-- MAGIC         F.col("_batch_id")
+-- MAGIC     )
+-- MAGIC     df_sc = dedup_df(df_sc_sel, ["external_supplier_id", "supplier_sku"])
+-- MAGIC     dq_sc = F.concat_ws(";", F.when(F.col("external_supplier_id").isNull() | F.col("supplier_sku").isNull(), F.lit("NULL_CATALOGUE_KEY")), F.when(F.col("unit_cost") < 0, F.lit("NEGATIVE_UNIT_COST")))
+-- MAGIC     df_sc_curated = add_silver_tech_cols(df_sc, "bronze_file_supplier_catalogue", F.to_json(F.struct("external_supplier_id", "supplier_sku")), ["external_supplier_id", "supplier_sku", "sku", "unit_cost", "currency_code", "minimum_order_qty", "lead_time_days", "is_available"], dq_sc)
+-- MAGIC     df_sc_valid = df_sc_curated.filter(F.col("_is_valid"))
+-- MAGIC     write_silver_merge(df_sc_valid, "retail_catalog.retail_silver.silver_supplier_catalogue", ["external_supplier_id", "supplier_sku"])
+-- MAGIC     summary.append(("FILE_SUPPLIER_CATALOGUE", "silver_supplier_catalogue", df_sc_raw.count(), df_sc_valid.count(), "SUCCESS"))
+-- MAGIC
+-- MAGIC     neon_var = spark.table("retail_catalog.retail_silver.silver_product_variants").select("variant_id", "sku")
+-- MAGIC     rec_sc = (
+-- MAGIC         df_sc_valid.alias("f")
+-- MAGIC         .join(neon_var.alias("v"), F.col("f.sku") == F.col("v.sku"), "left")
+-- MAGIC         .select(
+-- MAGIC             F.expr("uuid()").alias("reconciliation_id"),
+-- MAGIC             F.lit(batch_id).alias("batch_id"),
+-- MAGIC             F.lit("silver_supplier_catalogue").alias("feed_name"),
+-- MAGIC             F.concat_ws(":", F.col("f.external_supplier_id"), F.col("f.supplier_sku")).alias("feed_primary_key"),
+-- MAGIC             F.lit("silver_product_variants").alias("neon_target_table"),
+-- MAGIC             F.col("v.variant_id").alias("neon_matched_key"),
+-- MAGIC             F.when(F.col("v.variant_id").isNull(), F.lit("UNMATCHED_SKU")).otherwise(F.lit("MATCHED")).alias("reconciliation_status"),
+-- MAGIC             F.lit("sku").alias("comparison_field"),
+-- MAGIC             F.col("f.sku").alias("feed_value"),
+-- MAGIC             F.col("v.sku").alias("neon_value"),
+-- MAGIC             F.lit(None).cast("decimal(18,3)").alias("variance_amount"),
+-- MAGIC             F.when(F.col("v.variant_id").isNull(), F.lit("REVIEW_NEW_SKU")).otherwise(F.lit("NO_ACTION")).alias("disposition"),
+-- MAGIC             F.current_timestamp().alias("reconciled_at")
+-- MAGIC         )
+-- MAGIC     )
+-- MAGIC     recon_dfs.append(rec_sc)
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # FEED 3: Warehouse Inventory Snapshot -> silver_inventory_snapshots
+-- MAGIC # ==============================================================================
+-- MAGIC df_is_raw = spark.table("retail_catalog.retail_bronze.bronze_file_inventory_snapshots")
+-- MAGIC if df_is_raw.count() > 0:
+-- MAGIC     df_is_sel = df_is_raw.select(
+-- MAGIC         F.trim(F.col("snapshot_id")).alias("snapshot_id"),
+-- MAGIC         F.col("snapshot_date").cast("date").alias("snapshot_date"),
+-- MAGIC         F.upper(F.trim(F.col("warehouse_code"))).alias("warehouse_code"),
+-- MAGIC         F.trim(F.col("sku")).alias("sku"),
+-- MAGIC         F.col("physical_quantity").cast("decimal(18,3)").alias("physical_quantity"),
+-- MAGIC         F.coalesce(F.col("damaged_quantity").cast("decimal(18,3)"), F.lit(0)).alias("damaged_quantity"),
+-- MAGIC         (F.col("physical_quantity").cast("decimal(18,3)") - F.coalesce(F.col("damaged_quantity").cast("decimal(18,3)"), F.lit(0))).alias("physical_sellable_quantity"),
+-- MAGIC         F.upper(F.trim(F.col("counting_status"))).alias("counting_status"),
+-- MAGIC         get_src_updated_col(df_is_raw).alias("_source_updated_at"),
+-- MAGIC         F.col("_ingested_at"),
+-- MAGIC         F.col("_batch_id")
+-- MAGIC     )
+-- MAGIC     df_is = dedup_df(df_is_sel, ["snapshot_date", "warehouse_code", "sku"])
+-- MAGIC     dq_is = F.concat_ws(";", F.when(F.col("warehouse_code").isNull() | F.col("sku").isNull() | F.col("snapshot_date").isNull(), F.lit("NULL_SNAPSHOT_KEY")), F.when((F.col("physical_quantity") < 0) | (F.col("damaged_quantity") < 0), F.lit("NEGATIVE_PHYSICAL_QTY")))
+-- MAGIC     df_is_curated = add_silver_tech_cols(df_is, "bronze_file_inventory_snapshots", F.to_json(F.struct("snapshot_date", "warehouse_code", "sku")), ["snapshot_id", "snapshot_date", "warehouse_code", "sku", "physical_quantity", "damaged_quantity", "counting_status"], dq_is)
+-- MAGIC     df_is_valid = df_is_curated.filter(F.col("_is_valid"))
+-- MAGIC     write_silver_merge(df_is_valid, "retail_catalog.retail_silver.silver_inventory_snapshots", ["snapshot_date", "warehouse_code", "sku"])
+-- MAGIC     summary.append(("FILE_INVENTORY_SNAPSHOT", "silver_inventory_snapshots", df_is_raw.count(), df_is_valid.count(), "SUCCESS"))
+-- MAGIC
+-- MAGIC     neon_inv_joined = (
+-- MAGIC         spark.table("retail_catalog.retail_silver.silver_inventory").alias("i")
+-- MAGIC         .join(spark.table("retail_catalog.retail_silver.silver_warehouses").alias("w"), "warehouse_id")
+-- MAGIC         .join(spark.table("retail_catalog.retail_silver.silver_product_variants").alias("v"), "variant_id")
+-- MAGIC         .select(
+-- MAGIC             F.col("i.inventory_id"),
+-- MAGIC             F.upper(F.col("w.warehouse_code")).alias("warehouse_code"),
+-- MAGIC             F.col("v.sku"),
+-- MAGIC             (F.col("i.available_qty") + F.col("i.damaged_qty")).cast("decimal(18,3)").alias("neon_physical_book_qty")
+-- MAGIC         )
+-- MAGIC     )
+-- MAGIC     rec_is = (
+-- MAGIC         df_is_valid.alias("f")
+-- MAGIC         .join(neon_inv_joined.alias("n"), (F.col("f.warehouse_code") == F.col("n.warehouse_code")) & (F.col("f.sku") == F.col("n.sku")), "left")
+-- MAGIC         .withColumn("qty_variance", (F.col("f.physical_quantity") - F.col("n.neon_physical_book_qty")).cast("decimal(18,3)"))
+-- MAGIC         .select(
+-- MAGIC             F.expr("uuid()").alias("reconciliation_id"),
+-- MAGIC             F.lit(batch_id).alias("batch_id"),
+-- MAGIC             F.lit("silver_inventory_snapshots").alias("feed_name"),
+-- MAGIC             F.col("f.snapshot_id").alias("feed_primary_key"),
+-- MAGIC             F.lit("silver_inventory").alias("neon_target_table"),
+-- MAGIC             F.col("n.inventory_id").alias("neon_matched_key"),
+-- MAGIC             F.when(F.col("n.inventory_id").isNull(), F.lit("UNMATCHED_INVENTORY_KEY"))
+-- MAGIC              .when(F.col("qty_variance") != 0, F.lit("CONFLICT_STOCK_VARIANCE"))
+-- MAGIC              .otherwise(F.lit("MATCHED")).alias("reconciliation_status"),
+-- MAGIC             F.lit("physical_vs_book_qty").alias("comparison_field"),
+-- MAGIC             F.col("f.physical_quantity").cast("string").alias("feed_value"),
+-- MAGIC             F.col("n.neon_physical_book_qty").cast("string").alias("neon_value"),
+-- MAGIC             F.col("qty_variance").alias("variance_amount"),
+-- MAGIC             F.when(F.col("n.inventory_id").isNull(), F.lit("INVESTIGATE_UNMAPPED_SKU"))
+-- MAGIC              .when(F.col("qty_variance") != 0, F.lit("OPS_CYCLE_COUNT_ADJUSTMENT_REVIEW"))
+-- MAGIC              .otherwise(F.lit("RECONCILED_OK")).alias("disposition"),
+-- MAGIC             F.current_timestamp().alias("reconciled_at")
+-- MAGIC         )
+-- MAGIC     )
+-- MAGIC     recon_dfs.append(rec_is)
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # FEED 4: Carrier Shipping Report -> silver_carrier_tracking_updates
+-- MAGIC # ==============================================================================
+-- MAGIC df_cr_raw = spark.table("retail_catalog.retail_bronze.bronze_file_carrier_reports")
+-- MAGIC if df_cr_raw.count() > 0:
+-- MAGIC     df_cr_sel = df_cr_raw.select(
+-- MAGIC         F.trim(F.col("carrier_name")).alias("carrier_name"),
+-- MAGIC         F.trim(F.col("tracking_number")).alias("tracking_number"),
+-- MAGIC         F.coalesce(F.trim(F.col("event_id")), F.sha2(F.concat_ws("||", F.col("carrier_name"), F.col("tracking_number"), F.col("event_status"), F.col("event_timestamp")), 256)).alias("event_id"),
+-- MAGIC         F.upper(F.trim(F.col("event_status"))).alias("event_status"),
+-- MAGIC         F.trim(F.col("event_description")).alias("event_description"),
+-- MAGIC         F.trim(F.col("event_location")).alias("event_location"),
+-- MAGIC         F.col("event_timestamp").cast("timestamp").alias("event_timestamp"),
+-- MAGIC         F.col("expected_delivery_at").cast("timestamp").alias("expected_delivery_at"),
+-- MAGIC         get_src_updated_col(df_cr_raw).alias("_source_updated_at"),
+-- MAGIC         F.col("_ingested_at"),
+-- MAGIC         F.col("_batch_id")
+-- MAGIC     )
+-- MAGIC     df_cr = dedup_df(df_cr_sel, ["carrier_name", "tracking_number", "event_id"])
+-- MAGIC     dq_cr = F.concat_ws(";", F.when(F.col("tracking_number").isNull() | F.col("event_status").isNull(), F.lit("NULL_CARRIER_EVENT_KEY")))
+-- MAGIC     df_cr_curated = add_silver_tech_cols(df_cr, "bronze_file_carrier_reports", F.to_json(F.struct("carrier_name", "tracking_number", "event_id")), ["carrier_name", "tracking_number", "event_id", "event_status", "event_timestamp"], dq_cr)
+-- MAGIC     df_cr_valid = df_cr_curated.filter(F.col("_is_valid"))
+-- MAGIC     write_silver_merge(df_cr_valid, "retail_catalog.retail_silver.silver_carrier_tracking_updates", ["carrier_name", "tracking_number", "event_id"])
+-- MAGIC     summary.append(("FILE_CARRIER_REPORT", "silver_carrier_tracking_updates", df_cr_raw.count(), df_cr_valid.count(), "SUCCESS"))
+-- MAGIC
+-- MAGIC     neon_ship = spark.table("retail_catalog.retail_silver.silver_shipments").select("shipment_id", "tracking_number", "shipment_status")
+-- MAGIC     rec_cr = (
+-- MAGIC         df_cr_valid.alias("f")
+-- MAGIC         .join(neon_ship.alias("s"), F.col("f.tracking_number") == F.col("s.tracking_number"), "left")
+-- MAGIC         .select(
+-- MAGIC             F.expr("uuid()").alias("reconciliation_id"),
+-- MAGIC             F.lit(batch_id).alias("batch_id"),
+-- MAGIC             F.lit("silver_carrier_tracking_updates").alias("feed_name"),
+-- MAGIC             F.concat_ws(":", F.col("f.tracking_number"), F.col("f.event_id")).alias("feed_primary_key"),
+-- MAGIC             F.lit("silver_shipments").alias("neon_target_table"),
+-- MAGIC             F.col("s.shipment_id").alias("neon_matched_key"),
+-- MAGIC             F.when(F.col("s.shipment_id").isNull(), F.lit("UNMATCHED_TRACKING_NUMBER")).otherwise(F.lit("MATCHED")).alias("reconciliation_status"),
+-- MAGIC             F.lit("shipment_status").alias("comparison_field"),
+-- MAGIC             F.col("f.event_status").alias("feed_value"),
+-- MAGIC             F.col("s.shipment_status").alias("neon_value"),
+-- MAGIC             F.lit(None).cast("decimal(18,3)").alias("variance_amount"),
+-- MAGIC             F.when(F.col("s.shipment_id").isNull(), F.lit("QUARANTINE_ORPHAN_TRACKING")).otherwise(F.lit("TRACKING_LINKED")).alias("disposition"),
+-- MAGIC             F.current_timestamp().alias("reconciled_at")
+-- MAGIC         )
+-- MAGIC     )
+-- MAGIC     recon_dfs.append(rec_cr)
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # FEED 5: Product Cost Updates -> silver_supplier_cost_updates
+-- MAGIC # ==============================================================================
+-- MAGIC df_pc_raw = spark.table("retail_catalog.retail_bronze.bronze_file_product_cost_updates")
+-- MAGIC if df_pc_raw.count() > 0:
+-- MAGIC     df_pc_sel = df_pc_raw.select(
+-- MAGIC         F.trim(F.col("external_supplier_id")).alias("external_supplier_id"),
+-- MAGIC         F.trim(F.col("supplier_sku")).alias("supplier_sku"),
+-- MAGIC         F.upper(F.trim(F.col("currency_code"))).alias("currency_code"),
+-- MAGIC         F.col("updated_unit_cost").cast("decimal(18,2)").alias("updated_unit_cost"),
+-- MAGIC         F.col("minimum_order_qty").cast("decimal(18,3)").alias("minimum_order_qty"),
+-- MAGIC         F.col("lead_time_days").cast("int").alias("lead_time_days"),
+-- MAGIC         F.col("effective_from").cast("timestamp").alias("effective_from"),
+-- MAGIC         get_src_updated_col(df_pc_raw).alias("_source_updated_at"),
+-- MAGIC         F.col("_ingested_at"),
+-- MAGIC         F.col("_batch_id")
+-- MAGIC     )
+-- MAGIC     df_pc = dedup_df(df_pc_sel, ["external_supplier_id", "supplier_sku", "effective_from"])
+-- MAGIC     dq_pc = F.concat_ws(";", F.when(F.col("external_supplier_id").isNull() | F.col("supplier_sku").isNull() | F.col("effective_from").isNull(), F.lit("NULL_COST_KEY")), F.when(F.col("updated_unit_cost") <= 0, F.lit("NON_POSITIVE_COST")))
+-- MAGIC     df_pc_curated = add_silver_tech_cols(df_pc, "bronze_file_product_cost_updates", F.to_json(F.struct("external_supplier_id", "supplier_sku", "effective_from")), ["external_supplier_id", "supplier_sku", "currency_code", "updated_unit_cost", "effective_from"], dq_pc)
+-- MAGIC     df_pc_valid = df_pc_curated.filter(F.col("_is_valid"))
+-- MAGIC     write_silver_merge(df_pc_valid, "retail_catalog.retail_silver.silver_supplier_cost_updates", ["external_supplier_id", "supplier_sku", "effective_from"])
+-- MAGIC     summary.append(("FILE_PRODUCT_COST_UPDATES", "silver_supplier_cost_updates", df_pc_raw.count(), df_pc_valid.count(), "SUCCESS"))
+-- MAGIC
+-- MAGIC     neon_pvs = spark.table("retail_catalog.retail_silver.silver_product_variant_suppliers").select("id", "supplier_id", "supplier_sku", "unit_cost")
+-- MAGIC     rec_pc = (
+-- MAGIC         df_pc_valid.alias("f")
+-- MAGIC         .join(neon_pvs.alias("p"), (F.col("f.external_supplier_id") == F.col("p.supplier_id")) & (F.col("f.supplier_sku") == F.col("p.supplier_sku")), "left")
+-- MAGIC         .withColumn("cost_diff", (F.col("f.updated_unit_cost") - F.col("p.unit_cost")).cast("decimal(18,3)"))
+-- MAGIC         .select(
+-- MAGIC             F.expr("uuid()").alias("reconciliation_id"),
+-- MAGIC             F.lit(batch_id).alias("batch_id"),
+-- MAGIC             F.lit("silver_supplier_cost_updates").alias("feed_name"),
+-- MAGIC             F.concat_ws(":", F.col("f.external_supplier_id"), F.col("f.supplier_sku")).alias("feed_primary_key"),
+-- MAGIC             F.lit("silver_product_variant_suppliers").alias("neon_target_table"),
+-- MAGIC             F.col("p.id").alias("neon_matched_key"),
+-- MAGIC             F.when(F.col("p.id").isNull(), F.lit("UNMATCHED_SUPPLIER_SKU"))
+-- MAGIC              .when(F.col("cost_diff") != 0, F.lit("CONFLICT_COST_CHANGE"))
+-- MAGIC              .otherwise(F.lit("MATCHED")).alias("reconciliation_status"),
+-- MAGIC             F.lit("unit_cost").alias("comparison_field"),
+-- MAGIC             F.col("f.updated_unit_cost").cast("string").alias("feed_value"),
+-- MAGIC             F.col("p.unit_cost").cast("string").alias("neon_value"),
+-- MAGIC             F.col("cost_diff").alias("variance_amount"),
+-- MAGIC             F.when(F.col("p.id").isNull(), F.lit("UNMAPPED_ITEM")).when(F.col("cost_diff") != 0, F.lit("PROCUREMENT_QUOTE_APPROVAL")).otherwise(F.lit("NO_ACTION")).alias("disposition"),
+-- MAGIC             F.current_timestamp().alias("reconciled_at")
+-- MAGIC         )
+-- MAGIC     )
+-- MAGIC     recon_dfs.append(rec_pc)
+-- MAGIC
+-- MAGIC # 3. Persist All Cross-System Reconciliation Results
+-- MAGIC if recon_dfs:
+-- MAGIC     df_all_recon = recon_dfs[0]
+-- MAGIC     for rdf in recon_dfs[1:]:
+-- MAGIC         df_all_recon = df_all_recon.unionByName(rdf)
+-- MAGIC     df_all_recon.write.format("delta").mode("append").saveAsTable("retail_catalog.retail_silver.silver_reconciliation_results")
+-- MAGIC
+-- MAGIC display(spark.createDataFrame(summary, ["feed_id", "silver_table", "bronze_rows", "valid_rows", "status"]))
+-- MAGIC display(spark.sql(f"SELECT feed_name, reconciliation_status, COUNT(*) AS records FROM retail_catalog.retail_silver.silver_reconciliation_results WHERE batch_id = '{batch_id}' GROUP BY feed_name, reconciliation_status ORDER BY feed_name, reconciliation_status"))
+-- MAGIC
+-- MAGIC dbutils.notebook.exit(json.dumps({"step": "02_Silver_Feeds_Reconciliation", "batch_id": batch_id, "feeds_curated": len(summary), "status": "SUCCESS"}))

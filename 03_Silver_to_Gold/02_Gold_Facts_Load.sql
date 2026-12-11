@@ -1,0 +1,459 @@
+-- Databricks notebook source
+-- MAGIC %python
+-- MAGIC # =====================================================================
+-- MAGIC # BLOCK A: PRODUCTION SPARK & DELTA LAKE ENGINE OPTIMIZATIONS
+-- MAGIC # =====================================================================
+-- MAGIC spark_configs = {
+-- MAGIC     "spark.sql.adaptive.enabled": "true",
+-- MAGIC     "spark.sql.adaptive.coalescePartitions.enabled": "true",
+-- MAGIC     "spark.sql.adaptive.advisoryPartitionSizeInBytes": "128MB",
+-- MAGIC     "spark.sql.adaptive.skewJoin.enabled": "true",
+-- MAGIC     "spark.sql.adaptive.skewJoin.skewedPartitionFactor": "3",
+-- MAGIC     "spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes": "64MB",
+-- MAGIC     "spark.sql.autoBroadcastJoinThreshold": str(64 * 1024 * 1024),  # 64 MB
+-- MAGIC     "spark.databricks.delta.optimizeWrite.enabled": "true",
+-- MAGIC     "spark.databricks.delta.autoCompact.enabled": "true",
+-- MAGIC }
+-- MAGIC
+-- MAGIC applied_configs = []
+-- MAGIC for k, v in spark_configs.items():
+-- MAGIC     try:
+-- MAGIC         spark.conf.set(k, v)
+-- MAGIC         applied_configs.append(k)
+-- MAGIC     except Exception:
+-- MAGIC         pass  # Serverless compute manages internal shuffle/AQE flags automatically
+-- MAGIC
+-- MAGIC print(f"✅ Block A Active ({len(applied_configs)}/{len(spark_configs)} Spark/Delta configs applied)")
+
+-- COMMAND ----------
+
+-- MAGIC %python
+-- MAGIC import uuid
+-- MAGIC import json
+-- MAGIC from datetime import datetime, timezone
+-- MAGIC from pyspark.sql import functions as F
+-- MAGIC
+-- MAGIC # 1. Job & Standalone Widgets
+-- MAGIC dbutils.widgets.text("batch_id", "")
+-- MAGIC dbutils.widgets.text("run_mode", "INCREMENTAL")
+-- MAGIC
+-- MAGIC passed_batch_id = dbutils.widgets.get("batch_id").strip()
+-- MAGIC run_mode = dbutils.widgets.get("run_mode").strip().upper() or "INCREMENTAL"
+-- MAGIC batch_id = passed_batch_id if passed_batch_id else f"BATCH_GOLD_FACT_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+-- MAGIC print(f"Starting Silver -> Gold Facts Load (11 Active Facts) | Batch: {batch_id} | Mode: {run_mode}")
+-- MAGIC
+-- MAGIC # Load Conformed Dimensions for Surrogate Key Resolution
+-- MAGIC dim_cust = spark.table("retail_catalog.retail_gold.dim_customer")
+-- MAGIC dim_prod = spark.table("retail_catalog.retail_gold.dim_product")
+-- MAGIC dim_sup  = spark.table("retail_catalog.retail_gold.dim_supplier")
+-- MAGIC dim_wh   = spark.table("retail_catalog.retail_gold.dim_warehouse")
+-- MAGIC dim_geo  = spark.table("retail_catalog.retail_gold.dim_geography")
+-- MAGIC dim_ccy  = spark.table("retail_catalog.retail_gold.dim_currency")
+-- MAGIC dim_pro  = spark.table("retail_catalog.retail_gold.dim_promotion")
+-- MAGIC dim_pm   = spark.table("retail_catalog.retail_gold.dim_payment_method")
+-- MAGIC dim_car  = spark.table("retail_catalog.retail_gold.dim_carrier")
+-- MAGIC
+-- MAGIC def date_to_key(ts_col):
+-- MAGIC     return F.coalesce(F.date_format(ts_col, "yyyyMMdd").cast("int"), F.lit(-1))
+-- MAGIC
+-- MAGIC def write_fact(df_fact, target_table, sk_col, bk_cols):
+-- MAGIC     if run_mode == "FULL_RELOAD" or not spark.catalog.tableExists(target_table):
+-- MAGIC         df_init = (
+-- MAGIC             df_fact
+-- MAGIC             .withColumn(sk_col, F.monotonically_increasing_id() + F.lit(1))
+-- MAGIC             .withColumn("_gold_loaded_at", F.current_timestamp())
+-- MAGIC         )
+-- MAGIC         ordered = [sk_col] + [c for c in df_init.columns if c != sk_col]
+-- MAGIC         df_init.select(*ordered).write.format("delta").mode("overwrite").saveAsTable(target_table)
+-- MAGIC     else:
+-- MAGIC         max_sk = max(0, int(spark.sql(f"SELECT COALESCE(MAX({sk_col}), 0) AS m FROM {target_table}").collect()[0]["m"]))
+-- MAGIC         df_stage = (
+-- MAGIC             df_fact
+-- MAGIC             .withColumn("_new_sk", F.monotonically_increasing_id() + F.lit(max_sk + 1))
+-- MAGIC             .withColumn("_gold_loaded_at", F.current_timestamp())
+-- MAGIC         )
+-- MAGIC         df_stage.createOrReplaceTempView("tmp_fact_stage")
+-- MAGIC         join_cond = " AND ".join([f"t.{k} = s.{k}" for k in bk_cols])
+-- MAGIC         non_pk = [c for c in df_fact.columns if c not in bk_cols]
+-- MAGIC         upd_set = ", ".join([f"t.{c} = s.{c}" for c in non_pk] + ["t._gold_loaded_at = s._gold_loaded_at"])
+-- MAGIC         ins_cols = ", ".join([sk_col] + df_fact.columns + ["_gold_loaded_at"])
+-- MAGIC         ins_vals = ", ".join(["s._new_sk"] + [f"s.{c}" for c in df_fact.columns] + ["s._gold_loaded_at"])
+-- MAGIC         spark.sql(f"""
+-- MAGIC             MERGE INTO {target_table} AS t
+-- MAGIC             USING tmp_fact_stage AS s
+-- MAGIC             ON {join_cond}
+-- MAGIC             WHEN MATCHED THEN UPDATE SET {upd_set}
+-- MAGIC             WHEN NOT MATCHED THEN INSERT ({ins_cols}) VALUES ({ins_vals})
+-- MAGIC         """)
+-- MAGIC     return spark.table(target_table).count()
+-- MAGIC
+-- MAGIC fact_summary = []
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 1. fact_sales (Grain: order_item_id — Booked Order-Line Economics)
+-- MAGIC # ==============================================================================
+-- MAGIC s_oi = spark.table("retail_catalog.retail_silver.silver_order_items").alias("oi")
+-- MAGIC s_o  = spark.table("retail_catalog.retail_silver.silver_orders").alias("o")
+-- MAGIC s_ca = spark.table("retail_catalog.retail_silver.silver_customer_addresses").alias("ca")
+-- MAGIC s_od = (
+-- MAGIC     spark.table("retail_catalog.retail_silver.silver_order_discounts")
+-- MAGIC     .filter(F.col("coupon_id").isNotNull())
+-- MAGIC     .groupBy("order_id")
+-- MAGIC     .agg(F.first("coupon_id").alias("coupon_id"))
+-- MAGIC     .alias("od")
+-- MAGIC )
+-- MAGIC
+-- MAGIC df_sales = (
+-- MAGIC     s_oi
+-- MAGIC     .join(s_o, "order_id", "inner")
+-- MAGIC     .join(s_ca, F.col("o.shipping_address_id") == F.col("ca.address_id"), "left")
+-- MAGIC     .join(s_od, "order_id", "left")
+-- MAGIC     .join(dim_cust.alias("dc"), (F.col("o.customer_id") == F.col("dc.customer_id")) & (F.col("o.order_date") >= F.col("dc.effective_from")) & (F.col("o.order_date") < F.col("dc.effective_to")), "left")
+-- MAGIC     .join(dim_prod.alias("dp"), (F.col("oi.variant_id") == F.col("dp.variant_id")) & (F.col("o.order_date") >= F.col("dp.effective_from")) & (F.col("o.order_date") < F.col("dp.effective_to")), "left")
+-- MAGIC     .join(dim_geo.alias("dg"), (F.upper(F.col("ca.country_code")) == F.col("dg.country_code")) & (F.initcap(F.coalesce(F.col("ca.city"), F.lit("Unknown"))) == F.col("dg.city")), "left")
+-- MAGIC     .join(dim_ccy.alias("dcur"), F.upper(F.col("o.currency_code")) == F.col("dcur.currency_code"), "left")
+-- MAGIC     .join(dim_pro.alias("dpr"), F.col("od.coupon_id") == F.col("dpr.coupon_id"), "left")
+-- MAGIC     .select(
+-- MAGIC         F.col("oi.order_item_id"),
+-- MAGIC         F.col("o.order_id"),
+-- MAGIC         F.col("o.order_number"),
+-- MAGIC         date_to_key(F.col("o.order_date")).alias("order_date_key"),
+-- MAGIC         F.coalesce(F.col("dc.customer_key"), F.lit(-1)).alias("customer_key"),
+-- MAGIC         F.coalesce(F.col("dp.product_key"), F.lit(-1)).alias("product_key"),
+-- MAGIC         F.coalesce(F.col("dg.geography_key"), F.lit(-1)).alias("geography_key"),
+-- MAGIC         F.coalesce(F.col("dcur.currency_key"), F.lit(-1)).alias("currency_key"),
+-- MAGIC         F.coalesce(F.col("dpr.promotion_key"), F.lit(-1)).alias("promotion_key"),
+-- MAGIC         F.col("o.order_status"),
+-- MAGIC         F.col("oi.quantity").alias("ordered_quantity"),
+-- MAGIC         F.col("oi.unit_price"),
+-- MAGIC         (F.col("oi.quantity") * F.col("oi.unit_price")).cast("decimal(18,2)").alias("gross_sales_amount"),
+-- MAGIC         F.col("oi.discount_amount"),
+-- MAGIC         F.col("oi.tax_amount"),
+-- MAGIC         F.col("oi.line_total").alias("net_sales_amount"),
+-- MAGIC         F.col("oi.unit_cost_at_sale"),
+-- MAGIC         F.lit(None).cast("decimal(18,2)").alias("reporting_amount_usd")
+-- MAGIC     )
+-- MAGIC )
+-- MAGIC cnt = write_fact(df_sales, "retail_catalog.retail_gold.fact_sales", "sales_key", ["order_item_id"])
+-- MAGIC fact_summary.append(("fact_sales", "order_item_id", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 2. fact_purchase (Grain: po_item_id — Accumulating Snapshot)
+-- MAGIC # ==============================================================================
+-- MAGIC s_poi = spark.table("retail_catalog.retail_silver.silver_purchase_order_items").alias("poi")
+-- MAGIC s_po  = spark.table("retail_catalog.retail_silver.silver_purchase_orders").alias("po")
+-- MAGIC s_pvs = spark.table("retail_catalog.retail_silver.silver_product_variant_suppliers").alias("pvs")
+-- MAGIC s_gri_agg = (
+-- MAGIC     spark.table("retail_catalog.retail_silver.silver_goods_receipt_items")
+-- MAGIC     .groupBy("po_item_id")
+-- MAGIC     .agg(
+-- MAGIC         F.sum("received_qty").alias("total_received_qty"),
+-- MAGIC         F.sum("accepted_qty").alias("total_accepted_qty"),
+-- MAGIC         F.sum("damaged_qty").alias("total_damaged_qty")
+-- MAGIC     )
+-- MAGIC     .alias("gri")
+-- MAGIC )
+-- MAGIC
+-- MAGIC df_purch = (
+-- MAGIC     s_poi
+-- MAGIC     .join(s_po, "purchase_order_id", "inner")
+-- MAGIC     .join(s_pvs, F.col("poi.product_variant_supplier_id") == F.col("pvs.id"), "left")
+-- MAGIC     .join(s_gri_agg, "po_item_id", "left")
+-- MAGIC     .join(dim_sup.alias("ds"), (F.col("po.supplier_id") == F.col("ds.supplier_id")) & (F.col("po.order_date") >= F.col("ds.effective_from")) & (F.col("po.order_date") < F.col("ds.effective_to")), "left")
+-- MAGIC     .join(dim_prod.alias("dp"), (F.col("pvs.variant_id") == F.col("dp.variant_id")) & (F.col("po.order_date") >= F.col("dp.effective_from")) & (F.col("po.order_date") < F.col("dp.effective_to")), "left")
+-- MAGIC     .join(dim_wh.alias("dw"), (F.col("po.warehouse_id") == F.col("dw.warehouse_id")) & (F.col("po.order_date") >= F.col("dw.effective_from")) & (F.col("po.order_date") < F.col("dw.effective_to")), "left")
+-- MAGIC     .join(dim_ccy.alias("dcur"), F.upper(F.col("po.currency_code")) == F.col("dcur.currency_code"), "left")
+-- MAGIC     .select(
+-- MAGIC         F.col("poi.po_item_id"),
+-- MAGIC         F.col("po.purchase_order_id"),
+-- MAGIC         F.col("po.po_number"),
+-- MAGIC         date_to_key(F.col("po.order_date")).alias("po_date_key"),
+-- MAGIC         date_to_key(F.col("po.expected_delivery_date")).alias("expected_delivery_date_key"),
+-- MAGIC         F.coalesce(F.col("ds.supplier_key"), F.lit(-1)).alias("supplier_key"),
+-- MAGIC         F.coalesce(F.col("dp.product_key"), F.lit(-1)).alias("product_key"),
+-- MAGIC         F.coalesce(F.col("dw.warehouse_key"), F.lit(-1)).alias("warehouse_key"),
+-- MAGIC         F.coalesce(F.col("dcur.currency_key"), F.lit(-1)).alias("currency_key"),
+-- MAGIC         F.col("po.status").alias("po_status"),
+-- MAGIC         F.col("poi.ordered_qty"),
+-- MAGIC         F.coalesce(F.col("gri.total_received_qty"), F.lit(0)).cast("decimal(18,3)").alias("received_qty"),
+-- MAGIC         F.coalesce(F.col("gri.total_accepted_qty"), F.lit(0)).cast("decimal(18,3)").alias("accepted_qty"),
+-- MAGIC         (F.col("poi.ordered_qty") - F.coalesce(F.col("gri.total_received_qty"), F.lit(0))).cast("decimal(18,3)").alias("outstanding_qty"),
+-- MAGIC         F.col("poi.unit_cost"),
+-- MAGIC         F.col("poi.line_total").alias("purchase_amount"),
+-- MAGIC         F.lit(None).cast("decimal(18,2)").alias("reporting_amount_usd")
+-- MAGIC     )
+-- MAGIC )
+-- MAGIC cnt = write_fact(df_purch, "retail_catalog.retail_gold.fact_purchase", "purchase_key", ["po_item_id"])
+-- MAGIC fact_summary.append(("fact_purchase", "po_item_id", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 3. fact_goods_receipt (Grain: receipt_item_id)
+-- MAGIC # ==============================================================================
+-- MAGIC s_gri = spark.table("retail_catalog.retail_silver.silver_goods_receipt_items").alias("gri")
+-- MAGIC s_gr  = spark.table("retail_catalog.retail_silver.silver_goods_receipts").alias("gr")
+-- MAGIC
+-- MAGIC df_gr = (
+-- MAGIC     s_gri
+-- MAGIC     .join(s_gr, "goods_receipt_id", "inner")
+-- MAGIC     .join(s_poi, "po_item_id", "left")
+-- MAGIC     .join(s_po, "purchase_order_id", "left")
+-- MAGIC     .join(s_pvs, F.col("poi.product_variant_supplier_id") == F.col("pvs.id"), "left")
+-- MAGIC     .join(dim_sup.alias("ds"), (F.col("po.supplier_id") == F.col("ds.supplier_id")) & (F.col("gr.received_date") >= F.col("ds.effective_from")) & (F.col("gr.received_date") < F.col("ds.effective_to")), "left")
+-- MAGIC     .join(dim_prod.alias("dp"), (F.col("pvs.variant_id") == F.col("dp.variant_id")) & (F.col("gr.received_date") >= F.col("dp.effective_from")) & (F.col("gr.received_date") < F.col("dp.effective_to")), "left")
+-- MAGIC     .join(dim_wh.alias("dw"), (F.col("gr.warehouse_id") == F.col("dw.warehouse_id")) & (F.col("gr.received_date") >= F.col("dw.effective_from")) & (F.col("gr.received_date") < F.col("dw.effective_to")), "left")
+-- MAGIC     .select(
+-- MAGIC         F.col("gri.receipt_item_id"),
+-- MAGIC         F.col("gr.goods_receipt_id"),
+-- MAGIC         F.col("gr.receipt_number"),
+-- MAGIC         F.col("poi.po_item_id"),
+-- MAGIC         date_to_key(F.col("gr.received_date")).alias("receipt_date_key"),
+-- MAGIC         F.coalesce(F.col("ds.supplier_key"), F.lit(-1)).alias("supplier_key"),
+-- MAGIC         F.coalesce(F.col("dp.product_key"), F.lit(-1)).alias("product_key"),
+-- MAGIC         F.coalesce(F.col("dw.warehouse_key"), F.lit(-1)).alias("warehouse_key"),
+-- MAGIC         F.col("gr.status").alias("receipt_status"),
+-- MAGIC         F.col("gri.received_qty"),
+-- MAGIC         F.col("gri.accepted_qty"),
+-- MAGIC         F.col("gri.damaged_qty"),
+-- MAGIC         (F.col("gri.accepted_qty") * F.coalesce(F.col("poi.unit_cost"), F.lit(0))).cast("decimal(18,2)").alias("accepted_value")
+-- MAGIC     )
+-- MAGIC )
+-- MAGIC cnt = write_fact(df_gr, "retail_catalog.retail_gold.fact_goods_receipt", "goods_receipt_key", ["receipt_item_id"])
+-- MAGIC fact_summary.append(("fact_goods_receipt", "receipt_item_id", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 4. fact_inventory_daily (Grain: variant_id x warehouse_id x snapshot_date)
+-- MAGIC # ==============================================================================
+-- MAGIC s_inv = spark.table("retail_catalog.retail_silver.silver_inventory").alias("i")
+-- MAGIC df_inv_daily = (
+-- MAGIC     s_inv
+-- MAGIC     .withColumn("snapshot_date", F.current_date())
+-- MAGIC     .join(dim_prod.alias("dp"), (F.col("i.variant_id") == F.col("dp.variant_id")) & (F.col("dp.is_current") == True), "left")
+-- MAGIC     .join(dim_wh.alias("dw"), (F.col("i.warehouse_id") == F.col("dw.warehouse_id")) & (F.col("dw.is_current") == True), "left")
+-- MAGIC     .select(
+-- MAGIC         F.col("i.variant_id"),
+-- MAGIC         F.col("i.warehouse_id"),
+-- MAGIC         F.col("snapshot_date"),
+-- MAGIC         date_to_key(F.col("snapshot_date")).alias("snapshot_date_key"),
+-- MAGIC         F.coalesce(F.col("dp.product_key"), F.lit(-1)).alias("product_key"),
+-- MAGIC         F.coalesce(F.col("dw.warehouse_key"), F.lit(-1)).alias("warehouse_key"),
+-- MAGIC         F.col("i.available_qty").alias("available_quantity"),
+-- MAGIC         F.col("i.reserved_qty").alias("reserved_quantity"),
+-- MAGIC         F.col("i.damaged_qty").alias("damaged_quantity"),
+-- MAGIC         (F.col("i.available_qty") + F.col("i.reserved_qty") + F.col("i.damaged_qty")).cast("decimal(18,3)").alias("on_hand_quantity"),
+-- MAGIC         F.lit(None).cast("decimal(18,2)").alias("inventory_value"),
+-- MAGIC         (F.col("i.available_qty") == 0).alias("stockout_flag"),
+-- MAGIC         F.lit("NEON_OPERATIONAL_BALANCE").alias("snapshot_source")
+-- MAGIC     )
+-- MAGIC )
+-- MAGIC cnt = write_fact(df_inv_daily, "retail_catalog.retail_gold.fact_inventory_daily", "inventory_snapshot_key", ["variant_id", "warehouse_id", "snapshot_date"])
+-- MAGIC fact_summary.append(("fact_inventory_daily", "variant x warehouse x date", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 5. fact_inventory_movement (Grain: movement_id)
+-- MAGIC # ==============================================================================
+-- MAGIC s_sm = spark.table("retail_catalog.retail_silver.silver_stock_movements").alias("sm")
+-- MAGIC df_mov = (
+-- MAGIC     s_sm
+-- MAGIC     .join(dim_prod.alias("dp"), (F.col("sm.variant_id") == F.col("dp.variant_id")) & (F.col("sm.movement_timestamp") >= F.col("dp.effective_from")) & (F.col("sm.movement_timestamp") < F.col("dp.effective_to")), "left")
+-- MAGIC     .join(dim_wh.alias("dw"), (F.col("sm.warehouse_id") == F.col("dw.warehouse_id")) & (F.col("sm.movement_timestamp") >= F.col("dw.effective_from")) & (F.col("sm.movement_timestamp") < F.col("dw.effective_to")), "left")
+-- MAGIC     .select(
+-- MAGIC         F.col("sm.movement_id"),
+-- MAGIC         date_to_key(F.col("sm.movement_timestamp")).alias("movement_date_key"),
+-- MAGIC         F.coalesce(F.col("dp.product_key"), F.lit(-1)).alias("product_key"),
+-- MAGIC         F.coalesce(F.col("dw.warehouse_key"), F.lit(-1)).alias("warehouse_key"),
+-- MAGIC         F.col("sm.movement_type"),
+-- MAGIC         F.col("sm.reference_type"),
+-- MAGIC         F.col("sm.reference_id"),
+-- MAGIC         F.col("sm.from_bucket"),
+-- MAGIC         F.col("sm.to_bucket"),
+-- MAGIC         F.abs(F.col("sm.quantity")).cast("decimal(18,3)").alias("movement_quantity"),
+-- MAGIC         F.col("sm.on_hand_delta")
+-- MAGIC     )
+-- MAGIC )
+-- MAGIC cnt = write_fact(df_mov, "retail_catalog.retail_gold.fact_inventory_movement", "movement_key", ["movement_id"])
+-- MAGIC fact_summary.append(("fact_inventory_movement", "movement_id", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 6. fact_payment_transaction (Grain: transaction_id)
+-- MAGIC # ==============================================================================
+-- MAGIC s_pt  = spark.table("retail_catalog.retail_silver.silver_payment_transactions").alias("pt")
+-- MAGIC s_pay = spark.table("retail_catalog.retail_silver.silver_payments").alias("pay")
+-- MAGIC
+-- MAGIC df_pt = (
+-- MAGIC     s_pt
+-- MAGIC     .join(s_pay, "payment_id", "inner")
+-- MAGIC     .join(s_o, "order_id", "left")
+-- MAGIC     .join(dim_cust.alias("dc"), (F.col("o.customer_id") == F.col("dc.customer_id")) & (F.col("pt.transaction_timestamp") >= F.col("dc.effective_from")) & (F.col("pt.transaction_timestamp") < F.col("dc.effective_to")), "left")
+-- MAGIC     .join(dim_pm.alias("dpm"), F.upper(F.trim(F.col("pay.payment_method"))) == F.col("dpm.payment_method_code"), "left")
+-- MAGIC     .join(dim_ccy.alias("dcur"), F.upper(F.col("pt.currency_code")) == F.col("dcur.currency_code"), "left")
+-- MAGIC     .select(
+-- MAGIC         F.col("pt.transaction_id"),
+-- MAGIC         F.col("pt.payment_id"),
+-- MAGIC         F.col("pay.order_id"),
+-- MAGIC         date_to_key(F.col("pt.transaction_timestamp")).alias("transaction_date_key"),
+-- MAGIC         F.coalesce(F.col("dc.customer_key"), F.lit(-1)).alias("customer_key"),
+-- MAGIC         F.coalesce(F.col("dpm.payment_method_key"), F.lit(-1)).alias("payment_method_key"),
+-- MAGIC         F.coalesce(F.col("dcur.currency_key"), F.lit(-1)).alias("currency_key"),
+-- MAGIC         F.col("pt.transaction_type"),
+-- MAGIC         F.col("pt.transaction_status"),
+-- MAGIC         F.col("pt.amount").alias("transaction_amount"),
+-- MAGIC         F.when((F.upper(F.col("pt.transaction_type")).isin("CAPTURE", "SETTLEMENT", "CHARGE")) & (F.upper(F.col("pt.transaction_status")).isin("SUCCESS", "SUCCEEDED", "COMPLETED")), F.col("pt.amount"))
+-- MAGIC          .when((F.upper(F.col("pt.transaction_type")).isin("REVERSAL", "VOID")) & (F.upper(F.col("pt.transaction_status")).isin("SUCCESS", "SUCCEEDED", "COMPLETED")), -F.col("pt.amount"))
+-- MAGIC          .otherwise(F.lit(0.00)).cast("decimal(18,2)").alias("net_collected_amount"),
+-- MAGIC         F.lit(None).cast("decimal(18,2)").alias("reporting_amount_usd")
+-- MAGIC     )
+-- MAGIC )
+-- MAGIC cnt = write_fact(df_pt, "retail_catalog.retail_gold.fact_payment_transaction", "payment_txn_key", ["transaction_id"])
+-- MAGIC fact_summary.append(("fact_payment_transaction", "transaction_id", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 7. fact_return (Grain: return_item_id)
+-- MAGIC # ==============================================================================
+-- MAGIC s_ri  = spark.table("retail_catalog.retail_silver.silver_return_items").alias("ri")
+-- MAGIC s_ret = spark.table("retail_catalog.retail_silver.silver_returns").alias("ret")
+-- MAGIC
+-- MAGIC df_ret = (
+-- MAGIC     s_ri
+-- MAGIC     .join(s_ret, "return_id", "inner")
+-- MAGIC     .join(s_oi, "order_item_id", "left")
+-- MAGIC     .join(dim_cust.alias("dc"), (F.col("ret.customer_id") == F.col("dc.customer_id")) & (F.col("ret.requested_at") >= F.col("dc.effective_from")) & (F.col("ret.requested_at") < F.col("dc.effective_to")), "left")
+-- MAGIC     .join(dim_prod.alias("dp"), (F.col("oi.variant_id") == F.col("dp.variant_id")) & (F.col("ret.requested_at") >= F.col("dp.effective_from")) & (F.col("ret.requested_at") < F.col("dp.effective_to")), "left")
+-- MAGIC     .select(
+-- MAGIC         F.col("ri.return_item_id"),
+-- MAGIC         F.col("ret.return_id"),
+-- MAGIC         F.col("ret.return_number"),
+-- MAGIC         F.col("ret.order_id"),
+-- MAGIC         F.col("ri.order_item_id"),
+-- MAGIC         date_to_key(F.col("ret.requested_at")).alias("return_requested_date_key"),
+-- MAGIC         date_to_key(F.col("ret.completed_at")).alias("return_completed_date_key"),
+-- MAGIC         F.coalesce(F.col("dc.customer_key"), F.lit(-1)).alias("customer_key"),
+-- MAGIC         F.coalesce(F.col("dp.product_key"), F.lit(-1)).alias("product_key"),
+-- MAGIC         F.col("ret.return_status"),
+-- MAGIC         F.col("ret.return_reason"),
+-- MAGIC         F.col("ri.condition").alias("item_condition"),
+-- MAGIC         F.col("ri.return_qty")
+-- MAGIC     )
+-- MAGIC )
+-- MAGIC cnt = write_fact(df_ret, "retail_catalog.retail_gold.fact_return", "return_key", ["return_item_id"])
+-- MAGIC fact_summary.append(("fact_return", "return_item_id", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 8. fact_refund (Grain: refund_id)
+-- MAGIC # ==============================================================================
+-- MAGIC s_ref = spark.table("retail_catalog.retail_silver.silver_refunds").alias("ref")
+-- MAGIC
+-- MAGIC df_ref = (
+-- MAGIC     s_ref
+-- MAGIC     .join(s_pay, "payment_id", "left")
+-- MAGIC     .join(s_o, "order_id", "left")
+-- MAGIC     .join(dim_cust.alias("dc"), (F.col("o.customer_id") == F.col("dc.customer_id")) & (F.coalesce(F.col("ref.processed_at"), F.col("ref.created_at")) >= F.col("dc.effective_from")) & (F.coalesce(F.col("ref.processed_at"), F.col("ref.created_at")) < F.col("dc.effective_to")), "left")
+-- MAGIC     .join(dim_ccy.alias("dcur"), F.upper(F.col("ref.currency_code")) == F.col("dcur.currency_code"), "left")
+-- MAGIC     .select(
+-- MAGIC         F.col("ref.refund_id"),
+-- MAGIC         F.col("ref.return_id"),
+-- MAGIC         F.col("ref.payment_id"),
+-- MAGIC         date_to_key(F.coalesce(F.col("ref.processed_at"), F.col("ref.created_at"))).alias("refund_date_key"),
+-- MAGIC         F.coalesce(F.col("dc.customer_key"), F.lit(-1)).alias("customer_key"),
+-- MAGIC         F.coalesce(F.col("dcur.currency_key"), F.lit(-1)).alias("currency_key"),
+-- MAGIC         F.col("ref.refund_amount"),
+-- MAGIC         F.when(F.upper(F.col("ref.refund_status")).isin("SUCCESS", "SUCCEEDED", "COMPLETED", "PROCESSED"), F.col("ref.refund_amount")).otherwise(F.lit(0.00)).cast("decimal(18,2)").alias("successful_refund_amount"),
+-- MAGIC         F.col("ref.refund_status"),
+-- MAGIC         F.lit(None).cast("decimal(18,2)").alias("reporting_amount_usd")
+-- MAGIC     )
+-- MAGIC )
+-- MAGIC cnt = write_fact(df_ref, "retail_catalog.retail_gold.fact_refund", "refund_key", ["refund_id"])
+-- MAGIC fact_summary.append(("fact_refund", "refund_id", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 9. fact_shipment (Grain: shipment_id)
+-- MAGIC # ==============================================================================
+-- MAGIC s_sh = spark.table("retail_catalog.retail_silver.silver_shipments").alias("sh")
+-- MAGIC s_shi_agg = (
+-- MAGIC     spark.table("retail_catalog.retail_silver.silver_shipment_items")
+-- MAGIC     .groupBy("shipment_id")
+-- MAGIC     .agg(
+-- MAGIC         F.countDistinct("shipment_item_id").cast("int").alias("shipped_item_count"),
+-- MAGIC         F.sum("shipped_qty").cast("decimal(18,3)").alias("shipped_quantity")
+-- MAGIC     )
+-- MAGIC     .alias("shia")
+-- MAGIC )
+-- MAGIC
+-- MAGIC df_sh = (
+-- MAGIC     s_sh
+-- MAGIC     .join(s_shi_agg, "shipment_id", "left")
+-- MAGIC     .join(dim_wh.alias("dw"), (F.col("sh.warehouse_id") == F.col("dw.warehouse_id")) & (F.coalesce(F.col("sh.shipped_at"), F.col("sh.created_at")) >= F.col("dw.effective_from")) & (F.coalesce(F.col("sh.shipped_at"), F.col("sh.created_at")) < F.col("dw.effective_to")), "left")
+-- MAGIC     .join(dim_car.alias("dcar"), F.trim(F.col("sh.carrier_name")) == F.col("dcar.carrier_name"), "left")
+-- MAGIC     .select(
+-- MAGIC         F.col("sh.shipment_id"),
+-- MAGIC         F.col("sh.order_id"),
+-- MAGIC         F.col("sh.tracking_number"),
+-- MAGIC         date_to_key(F.col("sh.shipped_at")).alias("shipment_date_key"),
+-- MAGIC         date_to_key(F.col("sh.delivered_at")).alias("delivered_date_key"),
+-- MAGIC         F.coalesce(F.col("dw.warehouse_key"), F.lit(-1)).alias("warehouse_key"),
+-- MAGIC         F.coalesce(F.col("dcar.carrier_key"), F.lit(-1)).alias("carrier_key"),
+-- MAGIC         F.col("sh.shipment_status"),
+-- MAGIC         F.coalesce(F.col("shia.shipped_item_count"), F.lit(0)).alias("shipped_item_count"),
+-- MAGIC         F.coalesce(F.col("shia.shipped_quantity"), F.lit(0)).cast("decimal(18,3)").alias("shipped_quantity"),
+-- MAGIC         F.when(F.col("sh.delivered_at").isNotNull() & F.col("sh.shipped_at").isNotNull(), ((F.unix_timestamp("sh.delivered_at") - F.unix_timestamp("sh.shipped_at")) / 3600.0).cast("decimal(18,2)")).alias("shipping_duration_hours"),
+-- MAGIC         F.when(F.col("sh.delivered_at").isNotNull() & F.col("sh.expected_delivery_at").isNotNull(), F.col("sh.delivered_at") <= F.col("sh.expected_delivery_at")).alias("delivered_on_time_flag")
+-- MAGIC     )
+-- MAGIC )
+-- MAGIC cnt = write_fact(df_sh, "retail_catalog.retail_gold.fact_shipment", "shipment_key", ["shipment_id"])
+-- MAGIC fact_summary.append(("fact_shipment", "shipment_id", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 10. fact_shipment_item_fulfillment (Grain: shipment_item_id — Split Fulfillment)
+-- MAGIC # ==============================================================================
+-- MAGIC s_shi = spark.table("retail_catalog.retail_silver.silver_shipment_items").alias("shi")
+-- MAGIC
+-- MAGIC df_shif = (
+-- MAGIC     s_shi
+-- MAGIC     .join(s_sh, "shipment_id", "inner")
+-- MAGIC     .join(s_oi, "order_item_id", "left")
+-- MAGIC     .join(s_o, "order_id", "left")
+-- MAGIC     .join(dim_prod.alias("dp"), (F.col("oi.variant_id") == F.col("dp.variant_id")) & (F.coalesce(F.col("sh.shipped_at"), F.col("shi.created_at")) >= F.col("dp.effective_from")) & (F.coalesce(F.col("sh.shipped_at"), F.col("shi.created_at")) < F.col("dp.effective_to")), "left")
+-- MAGIC     .join(dim_wh.alias("dw"), (F.col("sh.warehouse_id") == F.col("dw.warehouse_id")) & (F.coalesce(F.col("sh.shipped_at"), F.col("shi.created_at")) >= F.col("dw.effective_from")) & (F.coalesce(F.col("sh.shipped_at"), F.col("shi.created_at")) < F.col("dw.effective_to")), "left")
+-- MAGIC     .join(dim_car.alias("dcar"), F.trim(F.col("sh.carrier_name")) == F.col("dcar.carrier_name"), "left")
+-- MAGIC     .select(
+-- MAGIC         F.col("shi.shipment_item_id"),
+-- MAGIC         F.col("shi.shipment_id"),
+-- MAGIC         F.col("shi.order_item_id"),
+-- MAGIC         F.col("sh.order_id"),
+-- MAGIC         date_to_key(F.col("sh.shipped_at")).alias("shipped_date_key"),
+-- MAGIC         date_to_key(F.col("sh.delivered_at")).alias("delivered_date_key"),
+-- MAGIC         F.coalesce(F.col("dp.product_key"), F.lit(-1)).alias("product_key"),
+-- MAGIC         F.coalesce(F.col("dw.warehouse_key"), F.lit(-1)).alias("warehouse_key"),
+-- MAGIC         F.coalesce(F.col("dcar.carrier_key"), F.lit(-1)).alias("carrier_key"),
+-- MAGIC         F.col("shi.shipped_qty"),
+-- MAGIC         F.when(F.upper(F.col("sh.shipment_status")) == "DELIVERED", F.col("shi.shipped_qty")).otherwise(F.lit(None)).cast("decimal(18,3)").alias("delivered_qty"),
+-- MAGIC         F.when(F.col("oi.quantity") > 0, (F.col("oi.line_total") * (F.col("shi.shipped_qty") / F.col("oi.quantity"))).cast("decimal(18,2)")).alias("allocated_shipped_revenue")
+-- MAGIC     )
+-- MAGIC )
+-- MAGIC cnt = write_fact(df_shif, "retail_catalog.retail_gold.fact_shipment_item_fulfillment", "fulfillment_key", ["shipment_item_id"])
+-- MAGIC fact_summary.append(("fact_shipment_item_fulfillment", "shipment_item_id", cnt))
+-- MAGIC
+-- MAGIC # ==============================================================================
+-- MAGIC # 11. fact_shipment_tracking_event (Grain: tracking_event_id — Exact v1.2 Name)
+-- MAGIC # ==============================================================================
+-- MAGIC s_st = spark.table("retail_catalog.retail_silver.silver_shipment_tracking").alias("st")
+-- MAGIC
+-- MAGIC df_ste = (
+-- MAGIC     s_st
+-- MAGIC     .join(s_sh, "shipment_id", "left")
+-- MAGIC     .join(dim_car.alias("dcar"), F.trim(F.col("sh.carrier_name")) == F.col("dcar.carrier_name"), "left")
+-- MAGIC     .select(
+-- MAGIC         F.col("st.tracking_event_id"),
+-- MAGIC         F.col("st.shipment_id"),
+-- MAGIC         date_to_key(F.col("st.event_timestamp")).alias("event_date_key"),
+-- MAGIC         F.coalesce(F.col("dcar.carrier_key"), F.lit(-1)).alias("carrier_key"),
+-- MAGIC         F.col("st.event_status"),
+-- MAGIC         F.col("st.event_location"),
+-- MAGIC         F.col("st.event_description"),
+-- MAGIC         F.col("st.event_timestamp")
+-- MAGIC     )
+-- MAGIC )
+-- MAGIC cnt = write_fact(df_ste, "retail_catalog.retail_gold.fact_shipment_tracking_event", "tracking_event_key", ["tracking_event_id"])
+-- MAGIC fact_summary.append(("fact_shipment_tracking_event", "tracking_event_id", cnt))
+-- MAGIC
+-- MAGIC display(spark.createDataFrame(fact_summary, ["gold_fact", "grain", "total_rows"]))
+-- MAGIC dbutils.notebook.exit(json.dumps({"step": "02_Gold_Facts_Load", "batch_id": batch_id, "facts_loaded": len(fact_summary), "status": "SUCCESS"}))
