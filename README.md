@@ -7,7 +7,7 @@
 
 > **An end-to-end, metadata-driven Enterprise Lakehouse built from scratch on Databricks.** Unifies **29 operational Supabase PostgreSQL tables** and **5 external Unity Catalog Volume CSV feeds** into a multi-currency (**INR, GBP, USD**) **Fact Constellation (Galaxy Star Schema)** warehouse, **7 certified semantic views (`sem_*`)**, a **5-page AI/BI Dashboard**, and an instruction-guarded **Databricks Genie Agent**.
 
-📄 **[Read the Full Architecture, Workflows & Business Case Study (PDF)](./Docs/Global%20Retail%20Data%20Platform%20%E2%80%94%20End-to-End%20Architecture%20%26%20Business%20Case%20Study.pdf)**
+📄 **[Read the Full Architecture, Workflows & Business Case Study (PDF)](Docs)**
 
 ---
 
