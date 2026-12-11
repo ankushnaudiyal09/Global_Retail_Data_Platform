@@ -1,36 +1,38 @@
-# Global Retail Data Platform (v1) — Production-Grade Databricks Lakehouse
+# Global Retail Data Platform (v1) — Metadata-Driven Databricks Lakehouse
 
 [![Databricks](https://img.shields.io/badge/Databricks-Unity%20Catalog%20%7C%20Delta%20Lake-FF3621?style=for-the-badge&logo=databricks&logoColor=white)](https://www.databricks.com/)
 [![Apache Spark](https://img.shields.io/badge/PySpark-AQE%20%7C%20Liquid%20Clustering-E25A1C?style=for-the-badge&logo=apachespark&logoColor=white)](https://spark.apache.org/)
 [![PostgreSQL](https://img.shields.io/badge/Supabase-PostgreSQL%20CDC-3ECF8E?style=for-the-badge&logo=postgresql&logoColor=white)](https://supabase.com/)
-[![Governance](https://img.shields.io/badge/Governance-Dynamic%20PII%20Masking-0B192C?style=for-the-badge)]()
+[![Governance](https://img.shields.io/badge/Governance-Secrets%20%7C%20PII%20Masking-0B192C?style=for-the-badge)]()
 
-> **An end-to-end, metadata-driven Enterprise Lakehouse built from scratch on Databricks.** Unifies **29 operational PostgreSQL tables** and **5 external Unity Catalog Volume CSV feeds** into a multi-currency (**INR, GBP, USD**) **Fact Constellation (Galaxy Star Schema)** warehouse, **7 certified semantic views (`sem_*`)**, a **5-page AI/BI Dashboard**, and an instruction-guarded **Databricks Genie Agent**.
+> **An end-to-end, metadata-driven Enterprise Lakehouse built from scratch on Databricks.** Unifies **29 operational Supabase PostgreSQL tables** and **5 external Unity Catalog Volume CSV feeds** into a multi-currency (**INR, GBP, USD**) **Fact Constellation (Galaxy Star Schema)** warehouse, **7 certified semantic views (`sem_*`)**, a **5-page AI/BI Dashboard**, and an instruction-guarded **Databricks Genie Agent**.
 
-📄 **[Read the Full 19-Page Architecture, Workflows & AI/BI Specification (PDF)](./docs/Global_Retail_Data_PlatForm_Datbricks_Edition.pdf)**
+📄 **[Read the Full Architecture, Workflows & Business Case Study (PDF)](./Docs/Global%20Retail%20Data%20Platform%20%E2%80%94%20End-to-End%20Architecture%20%26%20Business%20Case%20Study.pdf)**
 
 ---
 
-## Executive Summary & Business Impact
+## Executive Summary & Production Metrics
 
-Multi-channel retail operations generate high-frequency events across order management, payment gateways, warehouse ledgers, supplier procurement, and carrier logistics. When these feeds live in isolated OLTP databases and partner CSV drops with conflicting currencies and mutable master attributes, leadership lacks an auditable, point-in-time operational baseline.
+Multi-channel retail operations generate high-frequency transactional events across order management, payment gateways, warehouse inventory ledgers, supplier procurement, and carrier logistics. When these feeds live in isolated OLTP databases and partner CSV drops with conflicting currencies and mutable master attributes, leadership lacks an auditable, point-in-time operational baseline.
 
-Instead of hardcoding 34 brittle ETL scripts, I engineered a **Metadata-Driven Framework (MDF)** backed by **Unity Catalog governance** and **non-blocking Data Quality (DQ) quarantine**:
+Instead of maintaining 34 hardcoded ETL scripts, I engineered a **Metadata-Driven Framework (MDF)** backed by **Unity Catalog governance**, **Databricks Secrets**, and **non-blocking Data Quality (DQ) quarantine**:
 
-| Platform Metric | Production Specification |
+| Platform Dimension | Production Specification |
 | :--- | :--- |
 | **Active Data Sources** | **34 Datasets** (29 Supabase PostgreSQL OLTP tables + 5 Unity Catalog Volume CSV feeds) |
 | **Metadata Control Plane** | **11 Delta Control & Audit Tables** (`retail_catalog.retail_control`) |
+| **Medallion Storage Tiers** | `retail_landing` (Volumes) → `retail_bronze` (CDF) → `retail_silver` (DQ/MERGE) → `retail_gold` |
 | **Gold Dimensional Model** | **Fact Constellation**: **12 Conformed Dimensions** (SCD1 & SCD2) + **11 Multi-Grain Fact Tables** |
-| **Consumption & Conversational BI** | **7 Certified Semantic Views (`sem_*`)** + **5-Page AI/BI Dashboard** + **Databricks Genie** |
-| **Security & Privacy** | **Unity Catalog Dynamic PII Masking** (`mask_pii_string`), **Databricks Secrets**, SSL/TLS |
-| **Verified Reliability** | **562 completed batch executions** with automated transient retry recovery & `0` orphaned FKs |
+| **Orchestration Topology** | **4 Databricks Jobs** (`Retail_Master_Orchestrator` + parallel ingestion + `ALL_SUCCESS` Gold gate) |
+| **Security & Governance** | **Databricks Secrets** (`retail-project-scope`), SSL/TLS DB connections, **Unity Catalog Dynamic PII Masking** |
+| **Consumption & BI** | **7 Certified Semantic Views (`sem_*`)** + **5-Page AI/BI Dashboard** + **Databricks Genie** |
+| **Verified Telemetry** | **562 completed batch runs** with automated retry recovery & `0` orphaned foreign keys |
 
 ---
 
-## End-to-End Architecture & Workflow DAG
+## End-to-End Architecture & Workflows DAG
 
-The platform decouples control-plane metadata (`retail_control`) from physical storage tiers (`retail_landing`, `retail_bronze`, `retail_silver`, `retail_gold`). Orchestration is managed via a 4-job Databricks Workflow topology (`workflows/`) with `ALL_SUCCESS` dependency gates:
+The platform decouples control-plane metadata (`retail_control`) from physical data storage tiers. Orchestration is governed by a 4-job Databricks Workflow DAG (`workflows/`) enforcing `ALL_SUCCESS` dependency gates so downstream dimensional models never refresh on incomplete ingestion runs:
 
 ```text
                        ┌──────────────────────────────────────┐
@@ -42,16 +44,22 @@ The platform decouples control-plane metadata (`retail_control`) from physical s
                     ▼                                           ▼
      ┌──────────────────────────────┐            ┌──────────────────────────────┐
      │      Supabase_Pipeline       │            │       Volumes_Pipeline       │
-     │  29 OLTP Tables → Bronze →   │            │  5 CSV Feeds → SHA-256 →     │
-     │  Silver (DQ + Idempotent     │            │  Bronze → Silver (Feed       │
-     │  Delta MERGE)                │            │  Reconciliation)             │
+     │  • 01_Supabase_to_Bronze     │            │  • 02_Volume_Files_to_Bronze │
+     │    (29 OLTP Tables, SSL +    │            │    (5 CSV Feeds, SHA-256     │
+     │     Composite Watermarks)    │            │     File Ledger)             │
+     │  • 01_Silver_Entities_       │            │  • 02_Silver_Feeds_          │
+     │    Curation (DQ + MERGE)     │            │    Reconciliation            │
      └──────────────┬───────────────┘            └──────────────┬───────────────┘
                     │                                           │
                     └─────────────────────┬─────────────────────┘
-                                          ▼  [ALL_SUCCESS Gate]
+                                          ▼  [ALL_SUCCESS Dependency Gate]
                        ┌──────────────────────────────────────┐
                        │            Gold_Warehouse            │
-                       │  12 Conformed Dims (SCD1/SCD2) →     │
-                       │  11 Multi-Grain Facts → 7 sem_*      │
-                       │  Semantic Views & AI/BI Refresh      │
+                       │  • 01_Gold_Dimensions_Load           │
+                       │    (12 Conformed Dims: SCD1 & SCD2)  │
+                       │  • 02_Gold_Facts_Load                │
+                       │    (11 Multi-Grain Facts, Liquid     │
+                       │     Clustering, -1 Surrogate Keys)   │
+                       │  • Semantic Modeling & BI Refresh    │
+                       │    (7 sem_* Views + PII Masking)     │
                        └──────────────────────────────────────┘
