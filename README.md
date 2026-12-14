@@ -69,4 +69,18 @@ The platform decouples control-plane metadata (`retail_control`) from physical d
                        │     Clustering, -1 Surrogate Keys)   │
                        │  • Semantic Modeling & BI Refresh    │
                        │    (7 sem_* Views + PII Masking)     │
+                        ---------------------------------------
+
+```
+
+
+## End to End Overview 
+
+
+<img width="1672" height="941" alt="Global Retail Data Architecture Infographic" src="https://github.com/user-attachments/assets/2c4d2d2b-3f66-49f9-9133-3a0bab9af554" />
+                    
+
+
+
+
                        └──────────────────────────────────────┘
