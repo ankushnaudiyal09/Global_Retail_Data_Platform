@@ -30,6 +30,13 @@ Instead of maintaining 34 hardcoded ETL scripts, I engineered a **Metadata-Drive
 
 ---
 
+## An Overview from an Eagle Eye
+
+<img width="2720" height="1530" alt="image" src="https://github.com/user-attachments/assets/c64c8726-4cc2-47a2-a15d-0c603d7c38fd" />
+
+
+
+
 ## End-to-End Architecture & Workflows DAG
 
 The platform decouples control-plane metadata (`retail_control`) from physical data storage tiers. Orchestration is governed by a 4-job Databricks Workflow DAG (`workflows/`) enforcing `ALL_SUCCESS` dependency gates so downstream dimensional models never refresh on incomplete ingestion runs:
